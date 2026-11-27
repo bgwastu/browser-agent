@@ -23,6 +23,7 @@ import {
 import { diffOutline } from "./outline.js";
 import { overlay, type OverlayCommand, type OverlayState } from "./overlay.js";
 import { SERVER_URL } from "./config.js";
+import { preflightWebSocket } from "./preflight.js";
 import { OVERLAY_KEY, SERVER_URL_KEY, type ActionResult, type BridgeMessage, type BridgeRequest, type ConnectionStatus, type PageDialog, type TabInfo, type UploadFile } from "./shared.js";
 
 const CDP_VERSION = "1.3";
@@ -59,6 +60,9 @@ function browserName(): string {
 
 let socket: WebSocket | null = null;
 let retryMs = 1_000;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let connecting = false;
+let generation = 0;
 /** The URL set in the popup, else the one built in; undefined until storage was read. */
 let serverUrl: string | undefined;
 let status: ConnectionStatus = { state: "off" };
@@ -73,56 +77,91 @@ async function loadServerUrl(): Promise<string> {
   return serverUrl;
 }
 
-function connect(): void {
-  if (socket !== null) return;
-  if (serverUrl === undefined) {
-    void loadServerUrl().then(connect);
-    return;
-  }
-  if (serverUrl === "") {
-    status = { state: "off" };
-    return;
-  }
-  let next: WebSocket;
+function scheduleRetry(gen: number): void {
+  if (gen !== generation) return;
+  if (retryTimer !== null) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (gen === generation) void connect();
+  }, retryMs);
+  retryMs = Math.min(retryMs * 2, 30_000);
+}
+
+async function connect(): Promise<void> {
+  if (socket !== null || connecting) return;
+  const gen = generation;
+  connecting = true;
   try {
-    next = new WebSocket(serverUrl);
-  } catch (error) {
-    status = { state: "error", error: message(error) };
-    return;
-  }
-  socket = next;
-  status = { state: "connecting", error: status.error };
-  next.onopen = () => {
-    retryMs = 1_000;
-    status = { state: "connected" };
-    send({ type: "hello", browser: browserName(), version: /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? "", extension: chrome.runtime.getManifest().version });
-  };
-  next.onmessage = (event) => {
-    let request: BridgeRequest;
-    try {
-      request = JSON.parse(String(event.data)) as BridgeRequest;
-    } catch {
+    if (serverUrl === undefined) {
+      await loadServerUrl();
+      if (gen !== generation) return;
+    }
+    if (serverUrl === undefined || serverUrl === "") {
+      status = { state: "off" };
       return;
     }
-    if (typeof request.id === "string") void handle(request);
-  };
-  next.onclose = (event) => {
-    if (socket !== next) return;
-    socket = null;
-    status = { state: "error", error: status.state === "connected" ? "Disconnected; retrying." : `Could not connect (code ${event.code}); retrying.` };
-    setTimeout(connect, retryMs);
-    retryMs = Math.min(retryMs * 2, 30_000);
-  };
+    const targetUrl = serverUrl;
+    status = { state: "connecting", error: status.error };
+
+    // Preflight over HTTP(S) so a 401/407 challenge never reaches Chromium's
+    // WebSocketAuthenticationHandler in the service worker, which crashes the browser.
+    const preflight = await preflightWebSocket(targetUrl);
+    if (gen !== generation) return;
+    if (!preflight.ok) {
+      status = { state: "error", error: preflight.error };
+      if (preflight.reason !== "invalid") scheduleRetry(gen);
+      return;
+    }
+
+    let next: WebSocket;
+    try {
+      next = new WebSocket(targetUrl);
+    } catch (error) {
+      status = { state: "error", error: message(error) };
+      return;
+    }
+    socket = next;
+    next.onopen = () => {
+      if (socket !== next) return;
+      retryMs = 1_000;
+      status = { state: "connected" };
+      send({ type: "hello", browser: browserName(), version: /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? "", extension: chrome.runtime.getManifest().version });
+    };
+    next.onmessage = (event) => {
+      if (socket !== next) return;
+      let request: BridgeRequest;
+      try {
+        request = JSON.parse(String(event.data)) as BridgeRequest;
+      } catch {
+        return;
+      }
+      if (typeof request.id === "string") void handle(request);
+    };
+    next.onclose = (event) => {
+      if (socket !== next) return;
+      socket = null;
+      status = { state: "error", error: status.state === "connected" ? "Disconnected; retrying." : `Could not connect (code ${event.code}); retrying.` };
+      scheduleRetry(gen);
+    };
+  } finally {
+    if (gen === generation) connecting = false;
+  }
 }
 
 /** Drops the current connection and connects to the URL now in storage. */
 function reconnect(): void {
+  generation++;
+  connecting = false;
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   const old = socket;
   socket = null;
   old?.close();
   retryMs = 1_000;
   serverUrl = undefined;
-  connect();
+  void connect();
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -222,11 +261,11 @@ async function spotlight(tabId: number, ref: string): Promise<void> {
 setInterval(() => send({ type: "ping" }), PING_MS);
 chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RECONNECT_ALARM) connect();
+  if (alarm.name === RECONNECT_ALARM) void connect();
 });
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
-connect();
+chrome.runtime.onStartup.addListener(() => void connect());
+chrome.runtime.onInstalled.addListener(() => void connect());
+void connect();
 
 // ---------------------------------------------------------------- tabs and groups
 
