@@ -1,0 +1,20 @@
+services:
+  browser-agent:
+    image: oven/bun:latest
+    working_dir: /app
+    volumes:
+      - .:/src:ro
+    command:
+      - sh
+      - -ec
+      - |
+        test -n "$$SECRET"
+        cp -R /src/. /app/
+        bun install --frozen-lockfile --production
+        exec bun server/src/index.ts
+    healthcheck:
+      test: [CMD, bun, -e, "if (!(await fetch('http://127.0.0.1:3000/healthz')).ok) process.exit(1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 30s
