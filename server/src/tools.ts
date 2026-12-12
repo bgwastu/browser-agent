@@ -27,14 +27,14 @@ export const BROWSER_TOOLS: readonly BrowserTool[] = [
   {
     name: "browser_tabs",
     method: "tabs",
-    description: "List the open tabs of the user's browser with tab ids, titles, URLs and tab groups. Agents keep their tabs in tab groups named for their task.",
+    description: "List open tabs with ids, titles, URLs and groups. At task start, note existing tab IDs; when done, close only tabs opened for this task. Never close pre-existing, user, or other-agent tabs. Groups are labels, not proof of ownership.",
     shape: shape("tabs", {}),
   },
   {
     name: "browser_navigate",
     method: "navigate",
     description:
-      "Without tab_id: open a URL in a new background tab, in the tab group named by `group`, and return its tab_id. With tab_id: load a URL in that tab, or pass back, forward or reload. Tabs a page opens (such as target=_blank links) join the same group.",
+      "Without tab_id: open a URL in a new background tab in the group named by `group` and return its tab_id. With tab_id: load a URL in that tab, or pass back, forward or reload. Track new tab IDs; at task completion, close only tabs opened for this task. Preserve pre-existing/user/other-agent tabs and tabs with unsaved work or that the user asked to keep. Groups are labels, not proof of ownership.",
     shape: shape("navigate", {
       tab_id: tabId.optional(),
       url: z.string().min(1).describe("A URL, or back, forward or reload (with tab_id)"),
@@ -67,7 +67,7 @@ export const BROWSER_TOOLS: readonly BrowserTool[] = [
     name: "browser_click",
     method: "click",
     description:
-      "Click an element by ref, or a point (x, y) from a browser_screenshot, with trusted mouse input; works while the tab is in the background. Also right or middle click (button), double or triple click (count), click with keys held (modifiers), hover only (menus that open on hover), and drag to a ref or point (drag_to; HTML drag and drop works too). If a ref was re-rendered, the one element with the same role and name is used. Like every action it answers with what changed in the page outline (or the new page), dialogs the page showed (accepted automatically), and tabs it opened.",
+      "Click an element by ref, or a point (x, y) from a browser_screenshot, with trusted mouse input; works while the tab is in the background. Also right or middle click (button), double or triple click (count), click with keys held (modifiers), hover only (menus that open on hover), and drag to a ref or point (drag_to; HTML drag and drop works too). If a ref was re-rendered, the one element with the same role and name is used. Like every action it answers with what changed in the page outline (or the new page), dialogs the page showed (accepted automatically), and tabs it opened. Track any new tab IDs for cleanup; close only task-created tabs when done.",
     shape: shape("click", {
       tab_id: tabId,
       ref: ref.optional(),
@@ -162,7 +162,7 @@ export const BROWSER_TOOLS: readonly BrowserTool[] = [
   {
     name: "browser_close",
     method: "close",
-    description: "Close a tab, for example one this agent opened and no longer needs.",
+    description: "Close a tab. At task completion, close tabs opened for this task that are no longer needed. Never close pre-existing, user, or other-agent tabs, tabs with unsaved work, or tabs the user asked to keep. If ownership is unclear, leave it open.",
     shape: shape("close", { tab_id: tabId }),
   },
 ];

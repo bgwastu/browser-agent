@@ -17,6 +17,8 @@ Forked from [qwadrox/bb-plugin-desktop-browser-agent](https://github.com/qwadrox
 
 ## Tools
 
+**Tab cleanup:** At task start, note existing tab IDs with `browser_tabs`. Track IDs returned when you open tabs or when actions report new tabs. When the task is complete, close only tabs opened for that task that are no longer needed. Preserve pre-existing, user, and other-agent tabs; also keep tabs with unsaved work or ones the user asked to leave open. Tab groups are labels, not proof of ownership. If unsure, leave the tab open.
+
 | Tool | What it does |
 | --- | --- |
 | `browser_tabs` | List the open tabs with ids, titles, URLs and groups |
