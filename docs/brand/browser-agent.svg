@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Browser Agent</title>
+  <path fill="#6345ec" d="M44 12Q64 -8 84 12Q113 10 116 44Q138 64 116 84Q113 116 84 116Q64 138 44 116Q12 116 12 84Q-10 64 12 44Q12 12 44 12Z"/>
+  <path fill="#fff" d="M32 42Q29 30 41 33L98 56Q109 61 97 66L75 74L65 98Q60 108 55 97Z"/>
+</svg>

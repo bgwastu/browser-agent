@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="browser-agent-console" content="1" />
+    <title>Browser Agent</title>
+    <link rel="icon" href="/logo.png" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="/logo.png" width="30" height="30" alt="" /><b>Browser Agent</b
+      ><button id="logout" hidden>Sign out</button>
+    </header>
+    <main>
+      <form id="login" hidden>
+        <h1>Sign in</h1>
+        <p>Enter the admin key for this server.</p>
+        <label>Admin key<input id="key" type="password" autocomplete="current-password" required /></label>
+        <button class="primary">Continue</button>
+      </form>
+      <p id="notice" role="status"></p>
+      <section id="home" hidden>
+        <section id="install" hidden>
+          <h1>Install Browser Agent</h1>
+          <p>We couldn’t detect the extension in this browser profile.</p>
+          <a
+            class="primary"
+            href="https://github.com/bgwastu/browser-agent/releases/latest/download/browser-agent-extension.zip"
+            >Download extension</a
+          >
+          <ol>
+            <li>Unzip the download and keep the folder.</li>
+            <li>Open Extensions in Chrome or Brave and enable Developer mode.</li>
+            <li>Choose <strong>Load unpacked</strong> and select the folder.</li>
+          </ol>
+          <button id="check">Check again</button>
+        </section>
+        <div class="line">
+          <h2>Browsers</h2>
+          <button id="pair" hidden>Pair browser</button>
+          <button id="config" class="primary">Connect agent</button>
+        </div>
+        <p id="hint"></p>
+        <section id="devices"></section>
+        <div class="line">
+          <h2>Activity</h2>
+          <span id="stream"></span><button id="pause">Pause</button>
+        </div>
+        <div id="events"></div>
+      </section>
+    </main>
+    <dialog id="dialog">
+      <h2 id="heading"></h2>
+      <p id="help"></p>
+      <textarea id="value" readonly rows="5" aria-label="Connection details"></textarea>
+      <div class="line"><button id="done">Done</button><button class="primary" id="copy">Copy</button></div>
+    </dialog>
+  </body>
+</html>

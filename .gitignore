@@ -1,4 +1,8 @@
-node_modules/
-extension/dist/
-*.zip
+/target/
+/devices.json
+/devices.tmp
 .env
+*.zip
+/extension/dist/
+/node_modules/
+/docs/browser-agent-review.md

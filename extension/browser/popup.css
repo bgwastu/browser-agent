@@ -1,0 +1,71 @@
+:root {
+  color-scheme: light dark;
+  font: 14px system-ui;
+}
+body {
+  width: 285px;
+  padding: 12px;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 18px;
+}
+label {
+  display: block;
+  margin: 12px 0;
+}
+input:not([type="checkbox"]) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 6px;
+  padding: 9px;
+  border-radius: 8px;
+  border: 1px solid #9694a4;
+}
+button {
+  cursor: pointer;
+  background: #4237a1;
+  color: white;
+  border: none;
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-weight: 600;
+}
+.quiet {
+  background: #87859929;
+  color: inherit;
+}
+hr {
+  border: 0;
+  border-top: 1px solid #8c8c9033;
+  margin: 16px 0;
+}
+small {
+  opacity: 0.8;
+  overflow-wrap: anywhere;
+}
+#error {
+  color: #db6344;
+}
+#check,
+#device {
+  display: block;
+  white-space: pre-line;
+}
+body {
+  font: 14px/1.5 system-ui;
+}
+button {
+  background: light-dark(#171717, #ededed);
+  color: light-dark(white, #151515);
+}
+.quiet {
+  background: transparent;
+}
+hr {
+  display: none;
+}

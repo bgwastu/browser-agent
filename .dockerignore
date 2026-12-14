@@ -1,5 +1,11 @@
-node_modules
-extension/dist
-.git
-*.zip
-.env
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!protocol/
+!web/
+!extension/
+extension/*
+!extension/browser/
+extension/browser/*
+!extension/browser/icons/
