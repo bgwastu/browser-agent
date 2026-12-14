@@ -1,6 +1,6 @@
 import { browserName, serverUrl } from "./pairing.js";
 import init, { check_request } from "./protocol.js";
-import { execute } from "./driver.js";
+import { execute, queueKey } from "./driver.js";
 
 const ready = init({ module_or_path: chrome.runtime.getURL("protocol_bg.wasm") });
 const queues = new Map();
@@ -29,33 +29,34 @@ async function heartbeat(ws) {
     }),
   );
 }
-function queue(ws, msg, active) {
-  const tab = msg.params.tab_id ?? "new";
+async function queue(ws, msg, active) {
   active.add(msg.id);
-  const task = (queues.get(tab) ?? Promise.resolve()).then(async () => {
-    try {
-      await ready;
-      check_request(msg.method, JSON.stringify(msg.params));
-      const settings = await chrome.storage.local.get(["device", "paused", "main", "files"]);
-      if (ws !== socket || !active.has(msg.id) || ws.readyState !== 1) return;
-      const result = await execute(
-        msg,
-        settings,
-        () => ws === socket && ws.readyState === 1 && active.has(msg.id),
-      );
-      const data = JSON.stringify({ id: msg.id, result });
-      if (new TextEncoder().encode(data).length > 7500000)
-        throw Error("Result too large. Narrow the request.");
-      if (ws === socket && active.has(msg.id) && ws.readyState === 1) ws.send(data);
-    } catch (e) {
-      if (ws === socket && active.has(msg.id) && ws.readyState === 1)
-        ws.send(JSON.stringify({ id: msg.id, error: String(e).slice(0, 1000) }));
-    } finally {
-      active.delete(msg.id);
-      if (queues.get(tab) === task) queues.delete(tab);
-    }
-  });
-  queues.set(tab, task);
+  const current = () => ws === socket && ws.readyState === 1 && active.has(msg.id);
+  let tab, release, lock;
+  try {
+    await ready;
+    check_request(msg.method, JSON.stringify(msg.params));
+    tab = await queueKey(msg);
+    const previous = queues.get(tab);
+    lock = new Promise((resolve) => {
+      release = resolve;
+    });
+    queues.set(tab, lock);
+    await previous;
+    if (!current()) return;
+    const settings = await chrome.storage.local.get(["device", "paused", "main", "files"]);
+    if (!current()) return;
+    const result = await execute(msg, settings, current);
+    const data = JSON.stringify({ id: msg.id, result });
+    if (new TextEncoder().encode(data).length > 7500000) throw Error("Result too large. Narrow the request.");
+    if (current()) ws.send(data);
+  } catch (e) {
+    if (current()) ws.send(JSON.stringify({ id: msg.id, error: String(e).slice(0, 1000) }));
+  } finally {
+    active.delete(msg.id);
+    release?.();
+    if (queues.get(tab) === lock) queues.delete(tab);
+  }
 }
 function again(gen, message) {
   if (gen !== generation) return;
@@ -95,7 +96,7 @@ async function connect() {
       ws.send(
         JSON.stringify({
           ticket,
-          protocol: 1,
+          protocol: 2,
           browser,
           version: navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1],
           extension: chrome.runtime.getManifest().version,

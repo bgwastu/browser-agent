@@ -18,6 +18,7 @@ struct Pending {
     reply: oneshot::Sender<Result<Value, String>>,
     start: Instant,
     meta: Value,
+    action: String,
 }
 
 impl App {
@@ -81,7 +82,7 @@ impl App {
         let Ok(hello) = serde_json::from_str::<Value>(&raw) else {
             return;
         };
-        if hello["protocol"] != 1 {
+        if hello["protocol"] != 2 {
             return;
         }
         let Some(id) = self
@@ -166,8 +167,14 @@ impl App {
                         for field in ["tab_id", "window_id"] {
                             if work.params[field].is_number() { meta[field] = work.params[field].clone() }
                         }
+                        let mut action = work.method.clone();
+                        if let Some(steps) = work.params["steps"].as_array() {
+                            let actions = steps.iter().filter_map(|s| s["action"].as_str()).collect::<Vec<_>>();
+                            action = actions.last().unwrap_or(&"execute").to_string();
+                            meta["tool"] = json!(actions.join(" → "));
+                        }
                         self.event(meta.clone());
-                        pending.insert(key.clone(), Pending { meta, start:Instant::now(), reply:work.reply });
+                        pending.insert(key.clone(), Pending { meta, action, start:Instant::now(), reply:work.reply });
                         let request = json!({"id":key,"method":work.method,"params":work.params,"agent":work.agent});
                         if !send(&mut ws, request).await { break }
                     }
@@ -188,7 +195,7 @@ impl App {
                             p.meta["bytes"] = json!(text.len());
                             if let Some(e) = value["error"].as_str() {
                                 finish(&self, p, "failed", Err(e.into()))
-                            } else if !value["error"].is_null() || !valid_result(&p.meta["tool"], &value["result"]) {
+                            } else if !value["error"].is_null() || !valid_result(&p.action, &value["result"]) {
                                 finish(&self, p, "failed", Err("Invalid browser reply. Check the tab before retrying.".into()))
                             } else {
                                 finish(&self, p, "ok", Ok(value["result"].take()))
@@ -216,12 +223,15 @@ impl App {
     }
 }
 // The MCP formatter unwraps these fields into text or image content.
-fn valid_result(tool: &Value, result: &Value) -> bool {
-    match tool.as_str() {
-        Some("read") => result["text"].is_string(),
-        Some("tabs") => result["tabs"].is_array(),
-        Some("screenshot") => result["data"].as_str().is_some_and(|data| !data.is_empty()),
-        _ => result.is_object(),
+fn valid_result(action: &str, result: &Value) -> bool {
+    match action {
+        "read" => result["text"].is_string(),
+        "tabs" => result["tabs"].is_array(),
+        "screenshot" => result["data"].as_str().is_some_and(|data| !data.is_empty()),
+        "wait" => result["found"] == true,
+        "close" => result["closed"].is_number(),
+        "eval" => result.get("value").is_some(),
+        _ => result.as_object().is_some_and(|v| !v.is_empty()),
     }
 }
 

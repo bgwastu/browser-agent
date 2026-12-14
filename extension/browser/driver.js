@@ -46,9 +46,19 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 /** Tabs whose page the user pressed Stop on: no calls until they press Resume. */
 const stoppedTabs = new Set();
-const restored = chrome.storage.session
-  .get("stopped")
-  .then(({ stopped = [] }) => stopped.forEach((id) => stoppedTabs.add(id)));
+// Browser-session metadata survives service worker restarts, never a browser restart.
+const owners = new Map();
+// Prevent numeric access from interleaving with an unfinished opening batch.
+const opening = new WeakSet();
+const saveOwners = () => chrome.storage.session.set({ owners: [...owners] });
+function releaseTab(id) {
+  if (owners.delete(id)) return saveOwners();
+}
+const restored = chrome.storage.session.get(["stopped", "owners"]).then(async (saved) => {
+  for (const id of saved.stopped ?? []) stoppedTabs.add(id);
+  const open = new Set((await chrome.tabs.query({})).map((t) => t.id));
+  for (const [id, owner] of saved.owners ?? []) if (open.has(id)) owners.set(id, owner);
+});
 async function stop(tabId, paused) {
   await restored;
   if (paused) stoppedTabs.add(tabId);
@@ -144,8 +154,7 @@ function tabSummary(tab, groups) {
   };
 }
 async function existingTab(tabId) {
-  if (typeof tabId !== "number")
-    throw new Error("tab_id must be a number from browser_tabs or browser_navigate.");
+  if (typeof tabId !== "number") throw new Error("tab_id must be a number from browser_tabs or navigate.");
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (tab === null) throw new Error(`Tab ${tabId} is closed. browser_tabs lists the open tabs.`);
   return tabId;
@@ -160,7 +169,7 @@ const dialogLog = new Map();
 const refCounters = new Map();
 /** Per tab, each ref's last outline line without the ref, to find its element again after a re-render. */
 const refLines = new Map();
-/** Tabs recording logs (since the first browser_logs call), with what they recorded. */
+/** Tabs recording logs (since the first logs call), with what they recorded. */
 const consoleLog = new Map();
 const networkLog = new Map();
 let sequence = Date.now() * 1000;
@@ -181,6 +190,43 @@ function remoteText(value) {
     return typeof value.value === "string" ? value.value : JSON.stringify(value.value);
   return value.description ?? value.unserializableValue ?? value.type ?? "";
 }
+// Keep diagnostics useful without retaining raw credential-bearing metadata.
+function logUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (!["http:", "https:"].includes(url.protocol)) return url.protocol;
+    return url.origin + url.pathname.replace(/[^/]{32,}/g, "[redacted]");
+  } catch {
+    return "[redacted]";
+  }
+}
+function logHeaders(headers) {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([k]) =>
+      /^(content-type|content-length|content-encoding|cache-control|accept|accept-encoding)$/i.test(k),
+    ),
+  );
+}
+function logBody(body) {
+  if (body.length > 500000) return "[large body omitted]";
+  try {
+    return JSON.stringify(JSON.parse(body), (key, value) => {
+      if (
+        /passw|passwd|token|secret|auth|session|cookie|credential|api.?key|csrf|xsrf|signature|^code$|^key$/i.test(
+          key,
+        )
+      )
+        return "[redacted]";
+      if (typeof value === "string") {
+        if (/^(bearer |basic |eyJ)/i.test(value)) return "[redacted]";
+        if (/^https?:/i.test(value)) return logUrl(value);
+      }
+      return value;
+    });
+  } catch {
+    return "[non-JSON body omitted]";
+  }
+}
 /** Records console and network events of tabs that are recording. */
 function recordEvent(tabId, method, params) {
   const logs = consoleLog.get(tabId);
@@ -195,7 +241,7 @@ function recordEvent(tabId, method, params) {
         level: String(params.type ?? "log"),
         text,
         ...(frame?.url && !text.includes(frame.url)
-          ? { source: `${frame.url}:${frame.lineNumber + 1}` }
+          ? { source: `${logUrl(frame.url)}:${frame.lineNumber + 1}` }
           : {}),
       });
       break;
@@ -207,7 +253,7 @@ function recordEvent(tabId, method, params) {
         level: "exception",
         text,
         ...(details.url && !text.includes(details.url)
-          ? { source: `${details.url}:${(details.lineNumber ?? 0) + 1}` }
+          ? { source: `${logUrl(details.url)}:${(details.lineNumber ?? 0) + 1}` }
           : {}),
       });
       break;
@@ -218,13 +264,13 @@ function recordEvent(tabId, method, params) {
       capped(logs, {
         level: entry.level ?? "log",
         text: `${entry.text ?? ""}`.slice(0, 4_000),
-        ...(entry.url ? { source: entry.url } : {}),
+        ...(entry.url ? { source: logUrl(entry.url) } : {}),
       });
       break;
     }
     case "Page.frameNavigated": {
       const frame = params.frame ?? {};
-      if (frame.parentId === undefined) capped(logs, { level: "navigated", text: frame.url ?? "" });
+      if (frame.parentId === undefined) capped(logs, { level: "navigated", text: logUrl(frame.url) });
       break;
     }
     case "Network.requestWillBeSent": {
@@ -236,10 +282,10 @@ function recordEvent(tabId, method, params) {
         seq: ++sequence,
         id,
         method: request.method ?? "GET",
-        url: request.url ?? "",
+        url: logUrl(request.url),
         type: String(params.type ?? "Other"),
-        ...(request.headers ? { headers: request.headers } : {}),
-        ...(request.postData ? { post: request.postData.slice(0, 20_000) } : {}),
+        ...(request.headers ? { headers: logHeaders(request.headers) } : {}),
+        ...(request.postData ? { post: logBody(request.postData).slice(0, 20_000) } : {}),
       });
       if (requests.size > LOG_LIMIT) {
         noteDrop(requests);
@@ -254,7 +300,7 @@ function recordEvent(tabId, method, params) {
         entry.seq = ++sequence;
         entry.status = response.status;
         entry.mime = response.mimeType;
-        if (response.headers) entry.responseHeaders = response.headers;
+        if (response.headers) entry.responseHeaders = logHeaders(response.headers);
       }
       break;
     }
@@ -318,6 +364,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   forget(tabId);
+  void restored.then(() => releaseTab(tabId));
   refCounters.delete(tabId);
   refLines.delete(tabId);
   dialogLog.delete(tabId);
@@ -509,11 +556,11 @@ function samePage(a, b) {
 }
 function staleRef(ref) {
   return new Error(
-    `Ref ${ref} is not on the page now: the element is gone, hidden, or changed. Call browser_read again and use a ref from it.`,
+    `Ref ${ref} is not on the page now: the element is gone, hidden, or changed. Call read again and use a ref from it.`,
   );
 }
 /** Reads the page before an action; each ref must be on it now. */
-async function startAction(tabId, refs) {
+async function startAction(tabId, refs, report) {
   try {
     await attach(tabId);
   } catch (error) {
@@ -524,7 +571,9 @@ async function startAction(tabId, refs) {
   const before =
     refs.length > 0
       ? ((await snapshot(tabId, { lines: true, maxChars: 1 })).lines ?? [])
-      : await outlineLines(tabId);
+      : report
+        ? await outlineLines(tabId)
+        : null;
   const remapped = [];
   const resolved = [];
   const targets = refs.map((ref) => {
@@ -574,6 +623,7 @@ async function placeOpenedTabs(tabId, opened, start, agent) {
     ) {
       await chrome.tabs.update(start.front, { active: true }).catch(() => undefined);
     }
+    if (!allowed(tab) || (owners.has(id) && owners.get(id).agent !== agent)) continue;
     if (source?.windowId === tab.windowId) await groupTab(id, group).catch(() => {});
     tabs.push(tabSummary(await chrome.tabs.get(id), await groupTitles()));
   }
@@ -581,15 +631,17 @@ async function placeOpenedTabs(tabId, opened, start, agent) {
 }
 /** Runs an action and reports what it did to the page: the outline's changes, dialogs it opened, tabs it opened. */
 async function act(tabId, agent, refs, params, work) {
-  const start = await startAction(tabId, refs);
+  const start = await startAction(tabId, refs, !params.intermediate);
   const opened = [];
   const onCreated = (tab) => {
-    // A link opened from a background tab names the window's front tab as its opener.
-    if (
-      tab.id !== undefined &&
-      (tab.openerTabId === tabId || (tab.openerTabId !== undefined && tab.openerTabId === start.front))
-    )
+    // A foreground opener can be ambiguous. Never claim a tab from a different opener.
+    if (tab.id !== undefined && tab.openerTabId === tabId) {
       opened.push(tab.id);
+      if (owners.has(tabId)) {
+        owners.set(tab.id, { agent });
+        void saveOwners();
+      }
+    }
   };
   chrome.tabs.onCreated.addListener(onCreated);
   dialogLog.set(tabId, []);
@@ -604,7 +656,7 @@ async function act(tabId, agent, refs, params, work) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const waitFor = waitForParam(params);
     const waited = waitFor !== null ? await waitForText(tabId, waitFor) : undefined;
-    const after = await outlineLines(tabId);
+    const after = params.intermediate ? null : await outlineLines(tabId);
     const url = tab?.url ?? "";
     outcome = {
       url,
@@ -841,7 +893,7 @@ async function fillField(tabId, ref, value) {
   if (field.kind === "select") return chooseOption(tabId, ref, value);
   if (field.kind === "text") return (await typeInto(tabId, ref, value)).value;
   throw new Error(
-    `Ref ${ref} is not a form field${field.kind === "file" ? " you can fill (it is a file input)" : ""}. Click it with browser_click instead.`,
+    `Ref ${ref} is not a form field${field.kind === "file" ? " you can fill (it is a file input)" : ""}. Click it with click instead.`,
   );
 }
 function base64Of(bytes) {
@@ -946,17 +998,17 @@ function screenshotClip(area, full, edge = SCREENSHOT_MAX_EDGE) {
   return { x, y, width, height, scale };
 }
 function scopeParam(value) {
-  if (value === undefined || value === null || value === "") return null;
+  if (value === undefined || value === null || value === "" || value === "all") return null;
   if (typeof value === "string" && (value === "main" || value === "dialog" || /^e\d+$/.test(value)))
     return value;
-  throw new Error('scope must be "main", "dialog", or a ref such as e12.');
+  throw new Error('scope must be "main", "dialog", "all", or a ref such as e12.');
 }
 function required(value, name) {
   if (typeof value !== "string" || value === "") throw new Error(`${name} must be a non-empty string.`);
   return value;
 }
 /** Opens a background tab in the agent's group, in the last focused window (or a new one). */
-async function openTab(url, agent, windowId) {
+async function openTab(url, group, windowId, owner) {
   const window =
     windowId === undefined
       ? await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null)
@@ -970,7 +1022,10 @@ async function openTab(url, agent, windowId) {
     tabId = (await chrome.windows.create({ url, focused: false }))?.tabs?.[0]?.id;
   }
   if (tabId === undefined) throw new Error("The browser did not create a tab.");
-  await groupTab(tabId, agent).catch(() => undefined);
+  owners.set(tabId, owner);
+  opening.add(owner);
+  await saveOwners();
+  await groupTab(tabId, group).catch(() => undefined);
   return tabId;
 }
 // ---------------------------------------------------------------- methods
@@ -986,12 +1041,19 @@ async function dispatch(request) {
       const tabs = windows
         .filter((w) => !w.incognito && (window_id === undefined || window_id === w.id))
         .flatMap((w) =>
-          w.tabs.filter(allowed).map((t) => ({ ...tabSummary(t, groups), type: w.type, focused: w.focused })),
+          w.tabs
+            .filter((t) => allowed(t) && (!owners.has(t.id) || owners.get(t.id).agent === agent))
+            .map((t) => ({
+              ...tabSummary(t, groups),
+              name: owners.get(t.id)?.name,
+              type: w.type,
+              focused: w.focused,
+            })),
         )
         .filter(
           (t) =>
             (group === undefined || t.group === group) &&
-            [t.title, t.url, t.group].join(" ").toLowerCase().includes(query.toLowerCase()),
+            [t.title, t.url, t.group, t.name].join(" ").toLowerCase().includes(query.toLowerCase()),
         );
       return { tabs };
     }
@@ -1001,7 +1063,7 @@ async function dispatch(request) {
       const history = target === "back" || target === "forward" || target === "reload";
       if (params.tab_id === undefined) {
         if (history) throw new Error(`${target} needs a tab_id.`);
-        const tabId = await openTab(target, params.group?.trim() || agent, params.window_id);
+        const tabId = await openTab(target, params.group?.trim() || agent, params.window_id, request.owner);
         await waitForLoad(tabId);
         const waitFor = waitForParam(params);
         const waited = waitFor !== null ? await waitForText(tabId, waitFor) : undefined;
@@ -1022,6 +1084,23 @@ async function dispatch(request) {
         return {};
       });
     }
+    case "wait": {
+      const { tab_id: id, selector, url_contains, text, timeout_ms = WAIT_FOR_MS } = request.params;
+      const deadline = Date.now() + timeout_ms;
+      do {
+        ensureActive(id);
+        const tab = await chrome.tabs.get(id);
+        if (!allowed(tab)) throw Error("Restricted tab");
+        const found = url_contains
+          ? tab.url?.includes(url_contains)
+          : selector
+            ? await evaluate(id, (css) => !!document.querySelector(css), selector)
+            : (await outlineLines(id))?.some((line) => line.toLowerCase().includes(text.toLowerCase()));
+        if (found) return { found: true };
+        await sleep(Math.min(150, Math.max(0, deadline - Date.now())));
+      } while (Date.now() < deadline);
+      throw Error("Wait timed out");
+    }
     case "read": {
       const { params } = request;
       const tabId = await existingTab(params.tab_id);
@@ -1031,6 +1110,7 @@ async function dispatch(request) {
         maxChars:
           typeof params.max_chars === "number" ? Math.min(Math.max(params.max_chars, 1_000), 60_000) : 5_000,
         scope: scopeParam(params.scope),
+        autoScope: params.scope === undefined && !params.query,
         interactive: params.interactive === true,
       };
       await waitForLoad(tabId);
@@ -1052,9 +1132,7 @@ async function dispatch(request) {
       const point =
         typeof params.x === "number" && typeof params.y === "number" ? { x: params.x, y: params.y } : null;
       if ((ref === null) === (point === null))
-        throw new Error(
-          "Pass a ref, or x and y (viewport CSS pixels, as in a browser_screenshot), not both.",
-        );
+        throw new Error("Pass a ref, or x and y (viewport CSS pixels, as in a screenshot), not both.");
       const button = params.button ?? "left";
       if (!["left", "right", "middle"].includes(button))
         throw new Error("button must be left, right or middle.");
@@ -1080,7 +1158,7 @@ async function dispatch(request) {
           target = await evaluate(tabId, pointAt, from);
           if (target === null)
             throw new Error(
-              `Nothing is at (${from.x}, ${from.y}): the point is outside the viewport. browser_screenshot shows the viewport, in the same CSS pixels.`,
+              `Nothing is at (${from.x}, ${from.y}): the point is outside the viewport. screenshot shows the viewport, in the same CSS pixels.`,
             );
         }
         const done = {
@@ -1160,7 +1238,7 @@ async function dispatch(request) {
           const response = await cdp(tabId, "Network.getResponseBody", { requestId: entry.id });
           body = response.base64Encoded
             ? `(binary, ${Math.round((response.body.length * 3) / 4)} bytes)`
-            : response.body;
+            : logBody(response.body);
         } catch (error) {
           bodyError = message(error);
         }
@@ -1273,7 +1351,7 @@ async function dispatch(request) {
       if (area.width <= 0 || area.height <= 0) {
         throw new Error(
           ref === null
-            ? "The tab's viewport has no size, so there is no picture. Read it with browser_read instead."
+            ? "The tab's viewport has no size, so there is no picture. Read it with read instead."
             : `Ref ${ref} takes no space on the page, so there is nothing to show.`,
         );
       }
@@ -1294,7 +1372,7 @@ async function dispatch(request) {
       } catch (error) {
         if (error instanceof TimeoutError) {
           throw new Error(
-            "The browser is not drawing this tab because it is in the background, so there is no picture. Read it with browser_read instead.",
+            "The browser is not drawing this tab because it is in the background, so there is no picture. Read it with read instead.",
           );
         }
         throw error;
@@ -1303,6 +1381,7 @@ async function dispatch(request) {
     case "close": {
       const tabId = await existingTab(request.params.tab_id);
       await chrome.tabs.remove(tabId);
+      await releaseTab(tabId);
       return { closed: tabId };
     }
     default: {
@@ -1359,12 +1438,9 @@ function allowed(tab) {
   }
   return true;
 }
-export async function execute(request, settings, active) {
-  await restored;
-  serverOrigin = settings.device.origin;
+function preflight(request, settings) {
   const { params: p, method } = request;
-  paused = !!settings.paused;
-  if (paused || !active()) throw Error("Browser paused or disconnected");
+
   if (method === "eval" && p.world === "main" && !settings.main)
     throw Error("Enable main-world evaluation in the extension");
   if (method === "upload" && p.files.some((f) => f.url || f.path) && !settings.files)
@@ -1373,8 +1449,14 @@ export async function execute(request, settings, active) {
     if (!/^https?:/i.test(p.url) || !allowed({ url: p.url }))
       throw Error("Use an HTTP(S) page outside the management origin");
   }
+}
+async function runStep(request, active) {
+  const { params: p, method, agent } = request;
   const id = p.tab_id;
   if (id !== undefined) {
+    const owner = owners.get(id);
+    if (owner && owner.agent !== agent) throw Error("Tab belongs to another agent");
+
     const tab = await chrome.tabs.get(id);
     if (!allowed(tab)) throw Error("Restricted tab");
     if (stoppedTabs.has(id)) {
@@ -1396,4 +1478,70 @@ export async function execute(request, settings, active) {
     running.delete(id);
     if (id !== undefined && method !== "close") await present(id, request.agent, false).catch(() => {});
   }
+}
+
+// Both numeric and named calls must enter the same queue.
+export async function queueKey({ method, agent, params: { name, tab_id } }) {
+  await restored;
+  if (method === "tabs") return "tabs";
+  const label = name ?? owners.get(tab_id)?.name;
+  if (label) return JSON.stringify([agent, label]);
+  return tab_id ?? "new";
+}
+
+export async function execute(request, settings, active) {
+  const {
+    agent,
+    params: { name, steps },
+  } = request;
+  serverOrigin = settings.device.origin;
+  paused = !!settings.paused;
+  if (paused || !active()) throw Error("Browser paused or disconnected");
+  if (request.method === "tabs") return dispatch(request);
+  if (request.method !== "execute") throw Error("Unsupported browser request");
+  let id = request.params.tab_id;
+  if (name) {
+    id = [...owners].find(([, o]) => o.agent === agent && o.name === name)?.[0];
+  }
+  if (id === undefined && (steps[0].action !== "navigate" || !/^https?:/.test(steps[0].url)))
+    throw Error("Unknown tab. Start with navigate and an HTTP(S) URL.");
+  if (id !== undefined && steps[0].window_id !== undefined) throw Error("window_id only targets new tabs");
+  if (opening.has(owners.get(id))) throw Error("Tab is still opening. Wait for its initial batch.");
+  const owner = { agent, name };
+  const plan = steps.map(({ action, ...params }) => ({ method: action, params, agent, owner }));
+  if (id !== undefined && plan.at(-1).method === "close" && !owners.has(id))
+    throw Error("Only tabs opened by this agent can be closed");
+  for (const [i, step] of plan.entries()) {
+    try {
+      preflight(step, settings);
+    } catch (e) {
+      throw Error(`Step ${i + 1} (${step.method}): ${message(e)}`);
+    }
+  }
+  const deadline = Date.now() + 60_000;
+  const runningNow = () => active() && Date.now() < deadline;
+  const opened = [];
+  let result;
+  try {
+    for (const [i, step] of plan.entries()) {
+      try {
+        if (!runningNow() || paused) throw Error("Paused, cancelled or time limit reached");
+        step.params.intermediate = i < plan.length - 1;
+        if (id !== undefined) step.params.tab_id = id;
+        result = await runStep(step, runningNow);
+        if (result.opened) id = result.opened.tab_id;
+        if (result.opened_tabs) opened.push(...result.opened_tabs);
+        if (result.wait_for?.found === false) throw Error("Wait timed out");
+      } catch (e) {
+        throw Error(
+          `Step ${i + 1} (${step.method})${id === undefined ? "" : " on tab " + id} failed. Check the page before retrying. ${message(e)}`,
+        );
+      }
+    }
+  } finally {
+    opening.delete(owner);
+  }
+  if (opened.length) result.opened_tabs = opened;
+  if (!result.opened && !result.closed && request.params.tab_id === undefined) result.tab_id = id;
+  return result;
 }

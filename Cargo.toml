@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "browser-agent"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 description = "Connect MCP clients to your browser through a paired extension"

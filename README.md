@@ -29,6 +29,29 @@ cargo run --locked
 
 For Docker, run `docker compose up --build -d` with the generated keys. For remote access set `ORIGIN` to the external HTTPS origin without a trailing slash. Preserve the Host header, upgrade WebSockets on `/ext` and disable buffering for `/api/events`. Keep the internal port private.
 
+## Browser automation
+
+Use the v2 server and extension together. Reload the existing unpacked extension in place and refresh the MCP tool list. Give each client its own `X-Agent-Id`. Clients sharing a label share tab names and ownership. Labels prevent accidental conflicts between trusted clients. Anyone with the MCP key can choose a label and access unowned tabs.
+
+- `browser_status` lists device IDs and connection state. Pass `device_id` when multiple browsers are paired.
+- `browser_tabs` finds available tabs by query, group or window.
+- `browser_execute` runs 1–12 ordered steps on one tab and returns the final result. Start with a URL to open a tab. Reuse its `tab_id` or a name for later calls.
+
+```json
+{
+  "name": "orders",
+  "steps": [
+    {"action": "navigate", "url": "https://example.org"},
+    {"action": "wait", "selector": "h1"},
+    {"action": "read", "query": "Example"}
+  ]
+}
+```
+
+Use refs from a read to fill or click. Reads prefer the visible dialog or main region. Use `scope: "all"` for the whole page. Wait for text, a CSS selector or a URL substring. A failed step stops the batch. Check the tab before retrying because earlier changes persist. Close only your own task tabs. Ownership lasts for the browser session.
+
+Network logs omit query strings, most headers and non-JSON bodies. JSON redaction is best effort. Page content, console output and logs can still contain private data.
+
 ## Development
 
 Run `make test`. To test the unpacked extension with disposable profiles, run `make extension`, set `CHROMIUM` to the Chrome for Testing executable and run `cargo test --locked --test browser -- --ignored --nocapture`. Reload the extension after rebuilding.

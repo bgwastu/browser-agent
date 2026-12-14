@@ -179,7 +179,7 @@ export function snapshotPage(options) {
     }
     if (element.isContentEditable && element.hasAttribute("contenteditable")) return "textbox";
     if (/^H[1-6]$/.test(tag)) return "heading";
-    // Something to drag (a card, a list item): browser_click drags it with drag_to.
+    // Something to drag (a card, a list item): click drags it with drag_to.
     if (element.getAttribute("draggable") === "true") return "draggable";
     return null;
   };
@@ -350,7 +350,7 @@ export function snapshotPage(options) {
           // No usable src.
         }
         push(
-          `(frame${title ? ` ${quoted(clean(title, 60))}` : ""}${host ? ` from ${host}` : ""}: another site's content, which browser_read cannot see; use browser_screenshot, or open the frame's URL in its own tab with browser_navigate)`,
+          `(frame${title ? ` ${quoted(clean(title, 60))}` : ""}${host ? ` from ${host}` : ""}: another site's content, which read cannot see; use screenshot, or open the frame's URL in its own tab with navigate)`,
         );
       }
       return;
@@ -397,6 +397,19 @@ export function snapshotPage(options) {
     }
   };
   let scopeRoot = document.body;
+  let automatic;
+  if (options.autoScope) {
+    const dialogs = Array.from(
+      document.querySelectorAll("dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]"),
+    ).filter(isVisible);
+    const mains = Array.from(document.querySelectorAll("main, [role=main]")).filter(isVisible);
+    if (dialogs.length) automatic = "dialog";
+    else if (mains.length === 1) {
+      automatic = "main";
+      scopeRoot = mains[0];
+    }
+    if (automatic === "dialog") scopeRoot = dialogs.at(-1);
+  }
   if (options.scope === "main") {
     scopeRoot = document.querySelector("main, [role=main]");
   } else if (options.scope === "dialog") {
@@ -411,7 +424,7 @@ export function snapshotPage(options) {
   // Refs of elements that are gone, hidden or changed (within what was read) expire.
   for (const [ref, element] of scopeRoot === null ? [] : previous) {
     if (seen.has(ref) || element.getAttribute(ATTRIBUTE) !== ref) continue;
-    if (options.scope !== null && scopeRoot !== null && !scopeRoot.contains(element)) continue;
+    if ((automatic || options.scope !== null) && scopeRoot !== null && !scopeRoot.contains(element)) continue;
     element.removeAttribute(ATTRIBUTE);
     element.removeAttribute(WAS);
   }
@@ -420,6 +433,7 @@ export function snapshotPage(options) {
   const header = [
     `Title: ${document.title}`,
     `URL: ${location.href}`,
+    ...(automatic ? [`Scope: ${automatic} (use scope "all" for whole page)`] : []),
     (() => {
       const scroller = mainScroller();
       const inner = scroller !== (document.scrollingElement ?? document.documentElement);
@@ -438,7 +452,7 @@ export function snapshotPage(options) {
   } else if (empty) {
     const elements = document.body?.getElementsByTagName("*").length ?? 0;
     body = [
-      `(The page shows no content yet: readyState ${document.readyState}, ${elements} elements in the body, viewport ${innerWidth}×${innerHeight}, ${document.visibilityState}. It may still be loading: call browser_read with wait_for, or take a browser_screenshot.)`,
+      `(The page shows no content yet: readyState ${document.readyState}, ${elements} elements in the body, viewport ${innerWidth}×${innerHeight}, ${document.visibilityState}. It may still be loading: call read with wait_for, or take a screenshot.)`,
     ];
   } else if (refQuery !== undefined) {
     body = lines.filter((line) => line.startsWith(`[${refQuery}] `));

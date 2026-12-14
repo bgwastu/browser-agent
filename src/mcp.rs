@@ -50,11 +50,13 @@ impl ServerHandler for Browser {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let method = request.name.strip_prefix("browser_").unwrap_or("");
-        let mut params = Value::Object(request.arguments.unwrap_or_default());
-        // Apply the same read budget to browsers running older extensions.
-        if method == "read" && params["max_chars"].is_null() {
-            params["max_chars"] = json!(5000);
-        }
+        let params = Value::Object(request.arguments.unwrap_or_default());
+        let last = params["steps"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|s| s["action"].as_str())
+            .unwrap_or(method)
+            .to_owned();
         let agent = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -65,16 +67,38 @@ impl ServerHandler for Browser {
             .take(40)
             .collect();
         let result = match protocol::validate(method, &params) {
+            Ok(()) if method == "status" => {
+                let devices = self.0.devices.lock().unwrap();
+                let live = self.0.live.lock().unwrap();
+                let list = devices
+                    .keys()
+                    .map(|id| match live.get(id) {
+                        Some(c) => json!({
+                            "device_id": id, "online": true, "browser": c.info["browser"],
+                            "extension": c.info["extension"], "paused": c.info["paused"],
+                            "pending": c.pending, "queued": c.tx.max_capacity()-c.tx.capacity()
+                        }),
+                        None => json!({"device_id":id,"online":false}),
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"devices":list}))
+            }
             Ok(()) => self.0.run(method.to_owned(), params, agent).await,
             Err(e) => Err(e),
         };
         let reply = match result {
             Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
-            Ok(v) if method == "screenshot" => CallToolResult::success(vec![ContentBlock::image(
-                v["data"].as_str().unwrap_or_default().to_string(),
-                "image/jpeg",
-            )]),
-            Ok(v) => CallToolResult::success(vec![ContentBlock::text(format_result(method, v))]),
+            Ok(v) if last == "screenshot" => {
+                let mut blocks = vec![ContentBlock::image(
+                    v["data"].as_str().unwrap().to_owned(),
+                    "image/jpeg",
+                )];
+                if let Some(id) = v["tab_id"].as_i64() {
+                    blocks.push(ContentBlock::text(format!("tab {id}")))
+                }
+                CallToolResult::success(blocks)
+            }
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(format_result(&last, v))]),
         };
         Ok(reply.into())
     }
@@ -82,8 +106,11 @@ impl ServerHandler for Browser {
 fn format_result(method: &str, mut v: Value) -> String {
     if method == "read" {
         let mut out = v["text"].as_str().unwrap_or_default().to_owned();
-        if v["wait_for"]["found"] == false {
-            out.insert_str(0, "Wait timed out.\n")
+        if let Some(id) = v["tab_id"].as_i64() {
+            out.insert_str(0, &format!("tab {id}\n"))
+        }
+        if let Some(opened) = v.get("opened_tabs") {
+            out.push_str(&format!("\nOpened: {opened}"))
         }
         if let Some(n) = v["nextOffset"].as_u64() {
             out.push_str(&format!("\nContinue with offset {n}."))
@@ -117,6 +144,9 @@ fn format_result(method: &str, mut v: Value) -> String {
                 tab["title"].as_str().unwrap_or_default(),
                 tab["url"].as_str().unwrap_or_default()
             ));
+            if let Some(name) = tab.get("name") {
+                out.push_str(&format!(" [name: {name}]"));
+            }
             if let Some(group) = tab["group"].as_str() {
                 out.push_str(&format!(" [group: {group}]"))
             }

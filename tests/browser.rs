@@ -124,10 +124,14 @@ impl Test {
             .clone()
     }
     async fn rpc(&self, method: &str, params: Value) -> Value {
+        self.rpc_as("Test", method, params).await
+    }
+    async fn rpc_as(&self, agent: &str, method: &str, params: Value) -> Value {
         let r = self
             .client
             .post(format!("{}/mcp", self.base))
             .bearer_auth(&self.mcp)
+            .header("x-agent-id", agent)
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", "2025-11-25")
             .json(&json!({"jsonrpc":"2.0","method":method,"params":params,"id":1}))
@@ -140,7 +144,20 @@ impl Test {
         assert!(v["error"].is_null(), "{v}");
         v["result"].clone()
     }
-    async fn call(&self, name: &str, args: Value) -> Value {
+    async fn call(&self, name: &str, mut args: Value) -> Value {
+        let mut name = name;
+        if !matches!(name, "execute" | "tabs" | "status") {
+            let mut params = json!({});
+            for key in ["tab_id", "device_id"] {
+                if let Some(v) = args.as_object_mut().unwrap().remove(key) {
+                    params[key] = v
+                }
+            }
+            args["action"] = json!(name);
+            params["steps"] = json!([args]);
+            args = params;
+            name = "execute";
+        }
         self.rpc(
             "tools/call",
             json!({"name":format!("browser_{name}"),"arguments":args}),
@@ -185,7 +202,16 @@ async fn authentication_and_schema() {
     let init=t.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}})).await;
     assert!(init["capabilities"]["tools"].is_object());
     let tools = t.rpc("tools/list", json!({})).await;
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["browser_status", "browser_tabs", "browser_execute"]
+    );
+    assert_eq!(t.tool("status", json!({})).await, r#"{"devices":[]}"#);
     assert_eq!(t.call("click", json!({"tab_id":1})).await["isError"], true);
     assert_eq!(t.call("tabs", json!({})).await["isError"], true);
     let code = t.code().await;
@@ -483,6 +509,11 @@ async fn scenario() {
         if kind == "normal" {
             target = info[0].clone()
         }
+        // A tab created outside the agent must survive even an explicit close step.
+        assert_eq!(
+            t.call("close", json!({"tab_id":info[1]})).await["isError"],
+            true
+        );
         let tabs = t.tool("tabs", json!({})).await;
         assert!(
             tabs.contains(&format!("Window {}", info[0])) && tabs.contains(kind),
@@ -806,7 +837,7 @@ async fn connect_device(t: &Test, device: &Value) -> Socket {
         .await
         .unwrap();
     ws.send(Message::text(
-        json!({"ticket":ticket["ticket"],"protocol":1}).to_string(),
+        json!({"ticket":ticket["ticket"],"protocol":2}).to_string(),
     ))
     .await
     .unwrap();
@@ -900,4 +931,147 @@ async fn overload_and_recovery() {
     })
     .await
     .expect("Bridge stalled");
+}
+
+#[tokio::test]
+#[ignore = "Requires unpacked extension and Chrome for Testing"]
+async fn batches() {
+    timeout(Duration::from_secs(60), batch_scenario())
+        .await
+        .unwrap();
+}
+async fn batch_scenario() {
+    let t = Test::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/orders", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route("/orders",axum::routing::get(||async {
+            axum::response::Html(r#"<title>Orders</title><nav>Outside</nav><main><h1>Inside</h1>
+            <label>Search<input></label><button onclick="document.querySelector('p').textContent=document.querySelector('input').value">Find</button>
+            <p>Ready</p></main>"#)
+        }))
+        .route("/api",axum::routing::post(||async {axum::Json(json!({"order":42,"nested":{"access_token":"private-value"}}))}));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _browser = Browser::open(&t, "Batch").await;
+    let batch = |steps: Value| t.call("execute", json!({"name":"orders","steps":steps}));
+    let out = t
+        .tool(
+            "execute",
+            json!({"name":"orders","steps":[
+                {"action":"navigate","url":url},
+                {"action":"wait","url_contains":"/orders"},
+                {"action":"wait","selector":"main input"},
+                {"action":"read"}
+            ]}),
+        )
+        .await;
+    assert!(out.contains("Inside") && !out.contains("Outside"), "{out}");
+    let id = out
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("tab ")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let find = |role: &str| {
+        out.lines()
+            .find(|line| line.contains(role))
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap()
+            .trim_start_matches('[')
+    };
+    let input = find("textbox");
+    let button = find("button");
+    let saved = batch(json!([
+        {"action":"fill","fields":[{"ref":input,"value":"Matched"}]},
+        {"action":"click","ref":button},
+        {"action":"wait","text":"Matched"},
+        {"action":"read","query":"Matched"}
+    ]))
+    .await;
+    assert!(
+        saved["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Matched"),
+        "{saved}"
+    );
+    // Numeric IDs and names for the same tab share one queue for the whole batch.
+    futures_util::stream::iter(0..8)
+        .for_each_concurrent(8, |i| {
+            let mut args = if i%2==0 { json!({"name":"orders"}) } else { json!({"tab_id":id}) };
+            args["steps"]=json!([
+                {"action":"eval","code":format!("document.body.dataset.batch = '{i}'"),"wait_for":"Inside"},
+                {"action":"eval","code":"return document.body.dataset.batch","wait_for":"Inside"}
+            ]);
+            let client=&t;
+            async move {
+                let result=client.tool("execute",args).await;
+                assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["value"],i.to_string());
+            }
+        }).await;
+    let outsider = t
+        .rpc_as(
+            "Other",
+            "tools/call",
+            json!({"name":"browser_execute","arguments":{"tab_id":id,"steps":[{"action":"read"}]}}),
+        )
+        .await;
+    assert_eq!(outsider["isError"], true, "{outsider}");
+    let blocked =
+        batch(json!([{"action":"wait","selector":"#missing","timeout_ms":100},{"action":"close"}]))
+            .await;
+    assert_eq!(blocked["isError"], true);
+    assert!(
+        blocked["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Step 1")
+    );
+    let rejected =
+        batch(json!([{"action":"eval","code":"document.title='oops'"},{"action":"click","x":3}]))
+            .await;
+    assert_eq!(rejected["isError"], true);
+    let all = t.tool("read", json!({"tab_id":id,"scope":"all"})).await;
+    assert!(
+        all.contains("Outside") && all.contains("Title: Orders"),
+        "{all}"
+    );
+    let fetch = r#"
+        const response = await fetch('/api?key=private-value', {
+            method: 'POST',
+            headers: {Authorization: 'Bearer private-value'},
+            body: JSON.stringify({password: 'private-value'})
+        });
+        return await response.json();
+    "#;
+    let logs = t
+        .tool(
+            "execute",
+            json!({"name":"orders","steps":[
+                {"action":"logs","recording":"start"},
+                {"action":"eval","code":fetch},
+                {"action":"logs","kind":"network","query":"/api"}
+            ]}),
+        )
+        .await;
+    assert!(!logs.contains("private-value"));
+    let req = serde_json::from_str::<Value>(&logs).unwrap()["entries"][0]["id"].clone();
+    assert!(req.is_string(), "{logs}");
+    let details = t.tool("logs", json!({"tab_id":id,"request_id":req})).await;
+    assert!(
+        details.contains("42")
+            && details.contains("[redacted]")
+            && !details.contains("private-value"),
+        "{details}"
+    );
+    let stop =
+        batch(json!([{"action":"logs","recording":"stop"},{"action":"read","query":"Inside"}]))
+            .await;
+    assert_ne!(stop["isError"], true, "{stop}");
+    assert_ne!(batch(json!([{"action":"close"}])).await["isError"], true);
+    assert_eq!(batch(json!([{"action":"read"}])).await["isError"], true);
 }
