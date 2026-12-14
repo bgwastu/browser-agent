@@ -161,7 +161,7 @@ pub fn validate(method: &str, p: &Value) -> Result<(), String> {
             return Tabs::deserialize(p).map(|_| ()).map_err(|e| e.to_string());
         }
         "execute" => {}
-        _ => return Err("Use browser_status, browser_tabs or browser_execute".into()),
+        _ => return Err("Use status, tabs or execute".into()),
     }
     let steps = p["steps"]
         .as_array()

@@ -158,11 +158,8 @@ impl Test {
             args = params;
             name = "execute";
         }
-        self.rpc(
-            "tools/call",
-            json!({"name":format!("browser_{name}"),"arguments":args}),
-        )
-        .await
+        self.rpc("tools/call", json!({"name":name,"arguments":args}))
+            .await
     }
     async fn tool(&self, name: &str, args: Value) -> String {
         let r = self.call(name, args).await;
@@ -209,7 +206,7 @@ async fn authentication_and_schema() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["browser_status", "browser_tabs", "browser_execute"]
+        ["status", "tabs", "execute"]
     );
     assert_eq!(t.tool("status", json!({})).await, r#"{"devices":[]}"#);
     assert_eq!(t.call("click", json!({"tab_id":1})).await["isError"], true);
@@ -437,7 +434,19 @@ async fn scenario() {
     let console = format!("{}/", t.base);
     // Create the dashboard only after the extension worker is running.
     b.new_tab(&t, &console).await;
-    b.js(&console, "document.readyState === 'complete' || new Promise(r => window.addEventListener('load', () => r(true), {once:true}))").await;
+    // The dashboard reveals the form after its initial session check.
+    b.js(
+        &console,
+        r#"new Promise(resolve => {
+        const timer = setInterval(() => {
+            if (document.querySelector('#login:not([hidden])')) {
+                clearInterval(timer);
+                resolve(true);
+            }
+        }, 50);
+    })"#,
+    )
+    .await;
     b.js(&console,&format!("document.querySelector('#key').value='{}';document.querySelector('#login').requestSubmit();true",t.admin)).await;
     b.wait_for_state(&console, "unpaired").await;
     assert_eq!(
@@ -1017,7 +1026,7 @@ async fn batch_scenario() {
         .rpc_as(
             "Other",
             "tools/call",
-            json!({"name":"browser_execute","arguments":{"tab_id":id,"steps":[{"action":"read"}]}}),
+            json!({"name":"execute","arguments":{"tab_id":id,"steps":[{"action":"read"}]}}),
         )
         .await;
     assert_eq!(outsider["isError"], true, "{outsider}");

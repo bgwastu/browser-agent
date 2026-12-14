@@ -154,9 +154,9 @@ function tabSummary(tab, groups) {
   };
 }
 async function existingTab(tabId) {
-  if (typeof tabId !== "number") throw new Error("tab_id must be a number from browser_tabs or navigate.");
+  if (typeof tabId !== "number") throw new Error("Use a numeric tab_id from the tabs tool or a navigate step.");
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (tab === null) throw new Error(`Tab ${tabId} is closed. browser_tabs lists the open tabs.`);
+  if (tab === null) throw new Error(`Tab ${tabId} is closed. Use the tabs tool to find open tabs.`);
   return tabId;
 }
 // ---------------------------------------------------------------- debugger

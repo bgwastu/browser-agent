@@ -39,7 +39,7 @@ impl ServerHandler for Browser {
                     unreachable!()
                 };
                 input.remove("title");
-                Tool::new(format!("browser_{method}"), desc, input)
+                Tool::new(method, desc, input)
             })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
@@ -49,7 +49,7 @@ impl ServerHandler for Browser {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let method = request.name.strip_prefix("browser_").unwrap_or("");
+        let method = request.name.as_ref();
         let params = Value::Object(request.arguments.unwrap_or_default());
         let last = params["steps"]
             .as_array()

@@ -33,9 +33,9 @@ For Docker, run `docker compose up --build -d` with the generated keys. For remo
 
 Use the v2 server and extension together. Reload the existing unpacked extension in place and refresh the MCP tool list. Give each client its own `X-Agent-Id`. Clients sharing a label share tab names and ownership. Labels prevent accidental conflicts between trusted clients. Anyone with the MCP key can choose a label and access unowned tabs.
 
-- `browser_status` lists device IDs and connection state. Pass `device_id` when multiple browsers are paired.
-- `browser_tabs` finds available tabs by query, group or window.
-- `browser_execute` runs 1–12 ordered steps on one tab and returns the final result. Start with a URL to open a tab. Reuse its `tab_id` or a name for later calls.
+- `status` lists device IDs and connection state. Pass `device_id` when multiple browsers are paired.
+- `tabs` finds available tabs by query, group or window.
+- `execute` runs 1–12 ordered steps on one tab and returns the final result. Start with a URL to open a tab. Reuse its `tab_id` or a name for later calls.
 
 ```json
 {
