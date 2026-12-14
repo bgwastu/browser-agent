@@ -11,5 +11,5 @@ test:
 .PHONY: icons
 icons:
 	@for size in 16 32 48 128; do \
-		rsvg-convert -w $$size -h $$size docs/brand/browser-agent.svg -o extension/browser/icons/icon-$$size.png || exit 1; \
+		rsvg-convert -w $$size -h $$size extension/icon.svg -o extension/browser/icons/icon-$$size.png || exit 1; \
 	done

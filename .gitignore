@@ -5,4 +5,3 @@
 *.zip
 /extension/dist/
 /node_modules/
-/docs/browser-agent-review.md
