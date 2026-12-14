@@ -585,6 +585,12 @@ async fn scenario() {
             .await
             .contains("stopped")
     );
+    // Stopping capture detaches the debugger. The next read must reattach.
+    assert!(
+        t.tool("read", json!({"tab_id":id,"query":"Invoices"}))
+            .await
+            .contains("# Invoices")
+    );
     t.tool("close", json!({"tab_id":id})).await;
     let _second = Browser::open(&t, "Personal").await;
     assert_eq!(t.call("tabs", json!({})).await["isError"], true);
@@ -613,10 +619,6 @@ async fn scenario() {
             !activity.contains(private),
             "Page content leaked into the console"
         )
-    }
-    if let Ok(path) = std::env::var("CONSOLE_PREVIEW") {
-        let shot = b.cdp(&console, "Page.captureScreenshot", json!({})).await;
-        std::fs::write(path, shot["data"].as_str().unwrap()).unwrap();
     }
     let devices = t.devices().await;
     let first = devices.iter().find(|d| d["label"] == "Work").unwrap();
@@ -661,4 +663,241 @@ async fn scenario() {
     let registrations = t.devices().await;
     assert_eq!(registrations.len(), 2);
     assert!(registrations.iter().all(|d| d["id"] != first["id"]));
+}
+
+#[tokio::test]
+#[ignore = "Requires unpacked extension and Chrome for Testing"]
+async fn browser_stress() {
+    timeout(Duration::from_secs(120), async {
+        let t = Test::new().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/{id}",
+            axum::routing::get(
+                |axum::extract::Path(id): axum::extract::Path<u32>| async move {
+                    axum::response::Html(format!("<title>Sample{id}</title><h1>Marker{id}</h1>"))
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _browser = Browser::open(&t, "Stress").await;
+        let mut tabs = Vec::new();
+        for i in 0..4 {
+            let opened = t
+                .tool("navigate", json!({"url":format!("{base}/{i}")}))
+                .await;
+            tabs.push(
+                serde_json::from_str::<Value>(&opened).unwrap()["opened"]["tab_id"]
+                    .as_i64()
+                    .unwrap(),
+            );
+        }
+        let update = t.tool("eval", json!({
+            "tab_id":tabs[0],
+            "code":"document.body.insertAdjacentHTML('beforeend', '<p>Additional order details</p>'.repeat(250)); return true"
+        })).await;
+        assert!(serde_json::from_str::<Value>(&update).unwrap()["changes"].is_object());
+        let page = t.tool("read", json!({"tab_id":tabs[0]})).await;
+        let first = page.strip_suffix("\nContinue with offset 5000.").unwrap();
+        let rest = t.tool("read", json!({"tab_id":tabs[0],"offset":5000})).await;
+        let full = t.tool("read", json!({"tab_id":tabs[0],"max_chars":15000})).await;
+        assert_eq!(format!("{first}{rest}"), full);
+        t.tool("eval", json!({"tab_id":tabs[0],"code":"document.querySelectorAll('p').forEach(p => p.remove())"})).await;
+        let start = std::time::Instant::now();
+        const COUNT: usize = 4096;
+        let mut timings = futures_util::stream::iter(0..COUNT)
+            .map(|n| {
+                let i = n % tabs.len();
+                let tab = tabs[i];
+                let t = &t;
+                async move {
+                    let now = std::time::Instant::now();
+                    if n / 4 % 3 == 0 {
+                        let result = t.tool("tabs", json!({"query":format!("Sample{i}")})).await;
+                        assert!(
+                            result.contains(&format!("tab {tab}: Sample{i}")),
+                            "{result}"
+                        );
+                    } else {
+                        let result = t.tool("read", json!({"tab_id":tab})).await;
+                        assert!(result.contains(&format!("Marker{i}")), "{result}");
+                    }
+                    now.elapsed()
+                }
+            })
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
+        timings.sort_unstable();
+        eprintln!(
+            "{COUNT} calls, concurrency 16, elapsed {:?}, p50 {:?}, p95 {:?}, max {:?}",
+            start.elapsed(),
+            timings[COUNT / 2 - 1],
+            timings[COUNT * 95 / 100],
+            timings[COUNT - 1]
+        );
+        // Each tab must serialize its own mutations while other tabs run in parallel.
+        let mut counters = futures_util::stream::iter(tabs.iter().cycle().take(64).copied())
+            .map(|tab| {
+                let t = &t;
+                async move {
+                    let code = r#"
+                        const el = document.body;
+                        el.dataset.count = Number(el.dataset.count || 0) + 1;
+                        return Number(el.dataset.count);
+                    "#;
+                    let args = json!({"tab_id":tab, "code":code, "wait_for":"Marker"});
+                    let result = t.tool("eval", args).await;
+                    let value = serde_json::from_str::<Value>(&result).unwrap();
+                    assert!(value.get("changes").is_none());
+                    (tab, value["value"].as_u64().unwrap())
+                }
+            })
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
+        counters.sort_unstable();
+        for tab in &tabs {
+            let values = counters.iter().filter(|(id, _)| id == tab).map(|(_, n)| *n);
+            assert!(values.eq(1..=16), "{counters:?}");
+        }
+        futures_util::stream::iter(&tabs)
+            .for_each_concurrent(4, |tab| {
+                let t = &t;
+                async move {
+                    let args = json!({"tab_id":tab, "max_edge":512});
+                    let shot = t.call("screenshot", args).await;
+                    assert_eq!(shot["content"][0]["type"], "image", "{shot}");
+                }
+            })
+            .await;
+        for tab in tabs {
+            t.tool("close", json!({"tab_id":tab})).await;
+        }
+    })
+    .await
+    .expect("Browser load test stalled");
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn receive(ws: &mut Socket) -> Value {
+    let msg = ws.next().await.unwrap().unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+
+async fn connect_device(t: &Test, device: &Value) -> Socket {
+    let ticket = t
+        .client
+        .post(format!("{}/api/ticket", t.base))
+        .bearer_auth(device["credential"].as_str().unwrap())
+        .json(&json!({"id":device["id"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let (mut ws, _) = connect_async(format!("{}/ext", t.base.replace("http:", "ws:")))
+        .await
+        .unwrap();
+    ws.send(Message::text(
+        json!({"ticket":ticket["ticket"],"protocol":1}).to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receive(&mut ws).await["ready"], true);
+    ws
+}
+
+#[tokio::test]
+async fn overload_and_recovery() {
+    timeout(Duration::from_secs(15), async {
+        let t = std::sync::Arc::new(Test::new().await);
+        let code = t.code().await;
+        let device = t
+            .api("pair", json!({"code":code.split_once('#').unwrap().1}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        let mut ws = connect_device(&t, &device).await;
+        let mut calls = tokio::task::JoinSet::new();
+        let submit = |n| {
+            let t = t.clone();
+            async move { (n, t.call("read", json!({"tab_id":n})).await) }
+        };
+        // Hold all active slots before filling the waiting queue.
+        for n in 1..=16 {
+            calls.spawn(submit(n));
+        }
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            active.push(receive(&mut ws).await);
+        }
+        for n in 17..=96 {
+            calls.spawn(submit(n));
+        }
+        for _ in 0..64 {
+            let (_, r) = calls.join_next().await.unwrap().unwrap();
+            assert_eq!(r["isError"], true);
+            assert!(
+                r["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("queue full")
+            );
+        }
+        let status = &t.devices().await[0];
+        assert_eq!(status["pending"], 16);
+        assert_eq!(status["queued"], 16);
+        for batch in 0..2 {
+            if batch == 1 {
+                for _ in 0..16 {
+                    active.push(receive(&mut ws).await);
+                }
+            }
+            while let Some(req) = active.pop() {
+                let reply =
+                    json!({"id":req["id"],"result":{"text":req["params"]["tab_id"].to_string()}});
+                ws.send(Message::text(reply.to_string())).await.unwrap();
+            }
+        }
+        while let Some(call) = calls.join_next().await {
+            let (n, r) = call.unwrap();
+            assert_eq!(r["content"][0]["text"], n.to_string());
+        }
+        for n in 1..=16 {
+            calls.spawn(submit(n));
+        }
+        for _ in 0..16 {
+            receive(&mut ws).await;
+        }
+        drop(ws);
+        while let Some(call) = calls.join_next().await {
+            assert_eq!(call.unwrap().1["isError"], true);
+        }
+        let mut ws = connect_device(&t, &device).await;
+        for result in [None, Some(json!({"text":"recovered"}))] {
+            calls.spawn(submit(1));
+            let req = receive(&mut ws).await;
+            let mut reply = json!({"id":req["id"]});
+            if let Some(value) = &result {
+                reply["result"] = value.clone();
+            }
+            ws.send(Message::text(reply.to_string())).await.unwrap();
+            let (_, r) = calls.join_next().await.unwrap().unwrap();
+            if result.is_none() {
+                assert_eq!(r["isError"], true, "{r}");
+            } else {
+                assert_eq!(r["content"][0]["text"], "recovered");
+            }
+        }
+    })
+    .await
+    .expect("Bridge stalled");
 }

@@ -175,7 +175,7 @@ impl App {
                         let Some(Ok(frame)) = frame else { break };
                         if matches!(frame, Message::Close(_)) { break }
                         let Message::Text(text) = frame else { continue };
-                        let Ok(value) = serde_json::from_str::<Value>(&text) else { break };
+                        let Ok(mut value) = serde_json::from_str::<Value>(&text) else { break };
                         last = Instant::now();
                         if let Some(c) = self.live.lock().unwrap().get_mut(&id) {
                             c.seen = last;
@@ -188,8 +188,10 @@ impl App {
                             p.meta["bytes"] = json!(text.len());
                             if let Some(e) = value["error"].as_str() {
                                 finish(&self, p, "failed", Err(e.into()))
+                            } else if !value["error"].is_null() || !valid_result(&p.meta["tool"], &value["result"]) {
+                                finish(&self, p, "failed", Err("Invalid browser reply. Check the tab before retrying.".into()))
                             } else {
-                                finish(&self, p, "ok", Ok(value["result"].clone()))
+                                finish(&self, p, "ok", Ok(value["result"].take()))
                             }
                         }
                     }
@@ -213,6 +215,16 @@ impl App {
         self.event(json!({"device":id,"state":"disconnected"}));
     }
 }
+// The MCP formatter unwraps these fields into text or image content.
+fn valid_result(tool: &Value, result: &Value) -> bool {
+    match tool.as_str() {
+        Some("read") => result["text"].is_string(),
+        Some("tabs") => result["tabs"].is_array(),
+        Some("screenshot") => result["data"].as_str().is_some_and(|data| !data.is_empty()),
+        _ => result.is_object(),
+    }
+}
+
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
     matches!(
         tokio::time::timeout(

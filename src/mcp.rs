@@ -35,11 +35,11 @@ impl ServerHandler for Browser {
         let tools = protocol::catalog()
             .into_iter()
             .map(|(method, desc, schema)| {
-                Tool::new(
-                    format!("browser_{method}"),
-                    desc,
-                    schema.as_object().unwrap().clone(),
-                )
+                let Value::Object(mut input) = schema else {
+                    unreachable!()
+                };
+                input.remove("title");
+                Tool::new(format!("browser_{method}"), desc, input)
             })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
@@ -50,7 +50,11 @@ impl ServerHandler for Browser {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let method = request.name.strip_prefix("browser_").unwrap_or("");
-        let params = Value::Object(request.arguments.unwrap_or_default());
+        let mut params = Value::Object(request.arguments.unwrap_or_default());
+        // Apply the same read budget to browsers running older extensions.
+        if method == "read" && params["max_chars"].is_null() {
+            params["max_chars"] = json!(5000);
+        }
         let agent = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -75,7 +79,7 @@ impl ServerHandler for Browser {
         Ok(reply.into())
     }
 }
-fn format_result(method: &str, v: Value) -> String {
+fn format_result(method: &str, mut v: Value) -> String {
     if method == "read" {
         let mut out = v["text"].as_str().unwrap_or_default().to_owned();
         if v["wait_for"]["found"] == false {
@@ -128,6 +132,17 @@ fn format_result(method: &str, v: Value) -> String {
         } else {
             out
         };
+    }
+    // Keep page identity and action results, but skip empty diff bookkeeping.
+    if let Some(changes) = v.get_mut("changes").and_then(Value::as_object_mut) {
+        changes.retain(|key, value| match key.as_str() {
+            "added" | "removed" => !value.as_array().is_some_and(Vec::is_empty),
+            "truncated" => value != false,
+            _ => true,
+        });
+        if changes.is_empty() {
+            v.as_object_mut().unwrap().remove("changes");
+        }
     }
     v.to_string()
 }

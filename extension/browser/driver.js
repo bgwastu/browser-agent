@@ -457,7 +457,6 @@ async function snapshot(tabId, options = {}) {
   const full = {
     query: null,
     offset: 0,
-    maxChars: 15_000,
     scope: null,
     interactive: false,
     start: refCounters.get(tabId) ?? 1,
@@ -1030,7 +1029,7 @@ async function dispatch(request) {
         query: typeof params.query === "string" && params.query !== "" ? params.query : null,
         offset: typeof params.offset === "number" ? params.offset : 0,
         maxChars:
-          typeof params.max_chars === "number" ? Math.min(Math.max(params.max_chars, 1_000), 60_000) : 15_000,
+          typeof params.max_chars === "number" ? Math.min(Math.max(params.max_chars, 1_000), 60_000) : 5_000,
         scope: scopeParam(params.scope),
         interactive: params.interactive === true,
       };
@@ -1137,6 +1136,8 @@ async function dispatch(request) {
       if (params.recording === "stop") {
         consoleLog.delete(tabId);
         networkLog.delete(tabId);
+        // Explicit detach doesn't reliably fire onDetach. Drop the cached world too.
+        forget(tabId);
         await chrome.debugger.detach({ tabId }).catch(() => {});
         return { stopped: true };
       }
