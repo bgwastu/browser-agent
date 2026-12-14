@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use std::{
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -218,28 +218,36 @@ impl Browser {
     async fn open(t: &Test, name: &str) -> Self {
         let profile = t.dir.path().join(name);
         let extension = std::fs::canonicalize("extension/dist").expect("Run make extension first");
-        let child =
-            Command::new(std::env::var("CHROMIUM").expect("Set CHROMIUM to Chrome for Testing"))
-                .args([
-                    "--headless=new",
-                    "--window-size=1360,1170",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--use-mock-keychain",
-                    "--remote-debugging-port=0",
-                ])
-                .arg(format!("--user-data-dir={}", profile.display()))
-                .arg(format!("--load-extension={}", extension.display()))
-                .arg(format!(
-                    "--disable-extensions-except={}",
-                    extension.display()
-                ))
-                .arg(&t.base)
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-        let chrome = Process(child);
+        let mut command =
+            Command::new(std::env::var("CHROMIUM").expect("Set CHROMIUM to Chrome for Testing"));
+        // Hosted Linux runners restrict unprivileged user namespaces. This
+        // throwaway profile only loads the test server and local fixtures.
+        if cfg!(target_os = "linux") && std::env::var_os("GITHUB_ACTIONS").is_some() {
+            command.arg("--no-sandbox");
+        }
+        let child = command
+            .args([
+                "--headless=new",
+                "--window-size=1360,1170",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--use-mock-keychain",
+                "--remote-debugging-port=0",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--load-extension={}", extension.display()))
+            .arg(format!(
+                "--disable-extensions-except={}",
+                extension.display()
+            ))
+            .arg(&t.base)
+            .spawn()
+            .unwrap();
+        let mut chrome = Process(child);
         let port = loop {
+            if let Some(status) = chrome.0.try_wait().unwrap() {
+                panic!("Chromium exited at startup: {status}");
+            }
             if let Ok(f) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
                 break f.lines().next().unwrap().parse().unwrap();
             }
