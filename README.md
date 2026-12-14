@@ -22,7 +22,7 @@ cargo run --locked
 
 1. Open [the console](http://127.0.0.1:3000) and sign in with `ADMIN_KEY` from `.env`.
 2. Enable Developer mode on the Extensions page. Load `extension/dist` or the unzipped [latest extension](https://github.com/bgwastu/browser-agent/releases/latest/download/browser-agent-extension.zip).
-3. Choose **Pair browser** and paste the one-time string into the extension.
+3. Choose **Pair this browser**, check the server address and confirm in the extension. For a different profile, choose **Pair with a code**.
 4. Choose **Connect agent** and replace the placeholder in your client's configuration with `MCP_KEY`.
 
 **Only connect trusted agents.** They can read and change signed-in pages. Use a dedicated browser profile and keep your keys private.

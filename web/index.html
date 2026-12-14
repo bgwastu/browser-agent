@@ -38,16 +38,31 @@
           </ol>
           <button id="check">Check again</button>
         </section>
+        <section id="local" aria-labelledby="local-title">
+          <div class="line">
+            <div class="grow" aria-live="polite">
+              <h1 id="local-title">This browser</h1>
+              <p id="hint">Checking the extension…</p>
+            </div>
+            <button id="pair" class="primary" hidden>Pair this browser</button>
+            <button id="config" class="primary" hidden>Connect agent</button>
+          </div>
+          <a
+            id="update"
+            hidden
+            href="https://github.com/bgwastu/browser-agent/releases/latest/download/browser-agent-extension.zip"
+            >Download the latest extension</a
+          >
+        </section>
         <div class="line">
           <h2>Browsers</h2>
-          <button id="pair" hidden>Pair browser</button>
-          <button id="config" class="primary">Connect agent</button>
+          <button id="manual">Pair with a code</button>
+          <button id="remote-config" hidden>Connect agent</button>
         </div>
-        <p id="hint"></p>
         <section id="devices"></section>
         <div class="line">
           <h2>Activity</h2>
-          <span id="stream"></span><button id="pause">Pause</button>
+          <span id="stream"></span><button id="pause">Pause feed</button>
         </div>
         <div id="events"></div>
       </section>

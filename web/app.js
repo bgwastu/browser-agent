@@ -48,10 +48,11 @@ $("config").onclick = () =>
       2,
     ),
   );
-$("pair").onclick = async () =>
+$("remote-config").onclick = $("config").onclick;
+$("manual").onclick = async () =>
   show(
-    "Pair a browser",
-    "Paste this string into the extension. It works once and expires in two minutes.",
+    "Pair with a code",
+    "Open the extension in the other browser, choose Pair with a code and paste this code within two minutes.",
     (await api("code", {})).pair,
   );
 $("logout").onclick = async () => {
@@ -69,22 +70,65 @@ $("login").onsubmit = async (e) => {
   }
 };
 let presenceTimer;
-function presence(state) {
-  $("install").hidden = !!state;
-  $("pair").hidden = !state;
-  text("hint", state && data?.devices.length === 0 ? "Pair this browser to get started." : "");
+let profile = { state: "checking" };
+const states = {
+  checking: ["Checking the extension…"],
+  unpaired: ["Extension installed. Confirm access in the next window.", "Pair this browser"],
+  waiting: ["Confirm access in the Browser Agent window.", "Show confirmation"],
+  connecting: ["Connecting to this server…"],
+  connected: ["Connected and ready for an agent."],
+  paused: ["Paused. Agents cannot start new actions.", "Resume access"],
+  offline: ["Disconnected. Your pairing is saved.", "Reconnect"],
+  retry: ["The extension lost its connection. Retrying automatically.", "Retry now"],
+  revoked: ["Access was revoked. Pair again to restore access.", "Pair again"],
+  elsewhere: ["This profile is paired with another server. Unpair it in the extension before switching."],
+  legacy: [
+    "Replace the files in your current extension folder, reload Browser Agent on the Extensions page, then refresh this page. You can still pair with a code.",
+  ],
+  unavailable: ["The extension didn’t respond. Reload it on the Extensions page, then refresh this page."],
+};
+function renderProfile(next) {
+  if (!data) return;
+  profile = next;
+  const current = data.devices.find((d) => d.id === profile.id);
+  let state = profile.state;
+  // The extension may finish pairing before the server snapshot catches up.
+  if (state === "connected" && (!current?.info || current.age > 45)) state = "connecting";
+  const [hint, action] = states[state] ?? [];
+  $("install").hidden = state !== "missing";
+  $("local").hidden = state === "missing";
+  $("update").hidden = state !== "legacy";
+  text("local-title", current?.label || "This browser");
+  text("hint", hint || "");
+  $("hint").className = state === "connected" ? "good" : "";
+  $("pair").hidden = !action;
+  if (action) text("pair", action);
+  $("config").hidden = state !== "connected";
+  $("remote-config").hidden = state === "connected" || !data.devices.some((d) => d.info);
+  $("local").dataset.state = state;
+  for (const node of $("devices").children) {
+    node.querySelector(".here").hidden = node.dataset.device !== current?.id;
+  }
 }
 function detect() {
+  if (!data) return;
   clearTimeout(presenceTimer);
-  presenceTimer = setTimeout(() => presence(null), 800);
-  document.dispatchEvent(new Event("browser-agent:check"));
+  presenceTimer = setTimeout(() => renderProfile({ state: "missing" }), 800);
+  document.dispatchEvent(new CustomEvent("browser-agent:check", { detail: data.devices.map((d) => d.id) }));
 }
 document.addEventListener("browser-agent:present", (e) => {
+  if (!data) return;
   clearTimeout(presenceTimer);
-  presence(true);
+  if (e.detail?.state === "checking") {
+    presenceTimer = setTimeout(() => renderProfile({ state: "unavailable" }), 3000);
+    return;
+  }
+  renderProfile(e.detail ?? { state: "legacy" });
 });
 $("check").onclick = () => location.reload();
-window.addEventListener("focus", detect);
+window.addEventListener("focus", () => {
+  if (data) void refresh();
+});
 
 function deviceCard(d) {
   const card = el("article", "");
@@ -97,7 +141,11 @@ function deviceCard(d) {
     !d.info ? "Offline" : d.age > 45 ? "Reconnecting" : d.info.paused ? "Paused" : "Connected",
   );
   if (status.textContent === "Connected") status.className = "good";
-  row.append(title, status);
+  const here = el("small", "This browser");
+  here.className = "here";
+  here.hidden = true;
+  card.dataset.device = d.id;
+  row.append(title, here, status);
   const details = el("details", "");
   details.open = !!document.getElementById(d.id)?.open;
   details.id = d.id;
@@ -131,6 +179,8 @@ async function refresh() {
   data = await api("status");
   data.devices.sort((a, b) => a.label.localeCompare(b.label));
   $("devices").replaceChildren(...data.devices.map(deviceCard));
+  renderProfile(profile);
+  detect();
   draw();
 }
 function draw() {
@@ -164,7 +214,7 @@ function draw() {
 }
 $("pause").onclick = () => {
   paused = !paused;
-  text("pause", paused ? "Resume" : "Pause");
+  text("pause", paused ? "Resume feed" : "Pause feed");
   draw();
 };
 let updated, frame;
@@ -173,7 +223,6 @@ async function start() {
   $("login").hidden = true;
   $("home").hidden = $("logout").hidden = false;
   text("notice", "");
-  detect();
   source = new EventSource("/api/events");
   source.addEventListener("reset", () => {
     rows = [];

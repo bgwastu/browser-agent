@@ -215,7 +215,7 @@ struct Browser {
     port: u16,
 }
 impl Browser {
-    async fn open(t: &Test, name: &str) -> Self {
+    async fn launch(t: &Test, name: &str) -> Self {
         let profile = t.dir.path().join(name);
         let extension = std::fs::canonicalize("extension/dist").expect("Run make extension first");
         let mut command =
@@ -257,6 +257,12 @@ impl Browser {
             _chrome: chrome,
             port,
         };
+        b.target("/agent-worker.js").await;
+        b
+    }
+    async fn open(t: &Test, name: &str) -> Self {
+        let b = Self::launch(t, name).await;
+        let port = b.port;
         let worker = b.target("/agent-worker.js").await;
         let url = worker["url"]
             .as_str()
@@ -286,6 +292,55 @@ impl Browser {
             b.js("popup.html", "document.body.innerText").await
         )
     }
+    async fn wait_for_state(&self, console: &str, expected: &str) {
+        let state = self
+            .js(
+                console,
+                &format!(
+                    r#"new Promise(resolve=>{{
+            let attempts=0;
+            const poll=setInterval(()=>{{
+                const state=document.querySelector('#local').dataset.state;
+                if(state==='{expected}'||++attempts>80){{clearInterval(poll);resolve(state)}}
+            }},100);
+        }})"#
+                ),
+            )
+            .await;
+        assert_eq!(state, expected);
+    }
+    async fn request(&self, console: &str) {
+        self.cdp(console, "Page.bringToFront", json!({})).await;
+        let point=self.js(console,"(()=>{const r=document.querySelector('#pair').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()").await;
+        for kind in ["mousePressed", "mouseReleased"] {
+            self.cdp(
+                console,
+                "Input.dispatchMouseEvent",
+                json!({"type":kind,"x":point[0],"y":point[1],"button":"left","clickCount":1}),
+            )
+            .await;
+        }
+        self.target("/approve.html").await;
+        let origin = self
+            .js(
+                "/approve.html",
+                r#"new Promise(resolve=>{
+            let n=0;const poll=setInterval(()=>{
+                const current=document.querySelector('#origin')?.textContent;
+                if(current||++n>20){clearInterval(poll);resolve(current)}
+            },100);
+        })"#,
+            )
+            .await;
+        assert_eq!(origin, console.trim_end_matches('/'));
+    }
+    async fn accept(&self, console: &str) {
+        self.js("/approve.html","document.querySelector('#name').value='Work';document.querySelector('#approval').requestSubmit();true").await;
+        sleep(Duration::from_millis(500)).await;
+        self.js(console, "window.dispatchEvent(new Event('focus'))")
+            .await;
+        self.wait_for_state(console, "connected").await;
+    }
     async fn target(&self, suffix: &str) -> Value {
         for _ in 0..50 {
             let list = reqwest::get(format!("http://127.0.0.1:{}/json/list", self.port))
@@ -294,10 +349,11 @@ impl Browser {
                 .json::<Vec<Value>>()
                 .await
                 .unwrap();
-            if let Some(t) = list
-                .into_iter()
-                .find(|v| v["url"].as_str().is_some_and(|u| u.ends_with(suffix)))
-            {
+            if let Some(t) = list.into_iter().find(|v| {
+                v["url"]
+                    .as_str()
+                    .is_some_and(|u| u.split('#').next().is_some_and(|url| url.ends_with(suffix)))
+            }) {
                 return t;
             }
             sleep(Duration::from_millis(100)).await;
@@ -347,7 +403,7 @@ async fn scenario() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app=axum::Router::new().fallback(||async{axum::response::Html(r#"<title>Fixture</title><main><h1>Invoices</h1><label>Name<input></label><button onclick="document.querySelector('p').textContent='Saved '+document.querySelector('input').value;console.error('saved')">Save</button><p></p><input type="file" aria-label="Report"></main>"#)});
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let b = Browser::open(&t, "Work").await;
+    let b = Browser::launch(&t, "Work").await;
     let console = format!("{}/", t.base);
     b.js(&console,&format!("document.querySelector('#key').value='{}';document.querySelector('#login').requestSubmit();true",t.admin)).await;
     sleep(Duration::from_millis(400)).await;
@@ -364,6 +420,54 @@ async fn scenario() {
         .await,
         true
     );
+    b.wait_for_state(&console, "unpaired").await;
+    b.js(&console, "document.querySelector('#pair').click();true")
+        .await;
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        b.js(
+            "/agent-worker.js",
+            "chrome.storage.session.get('approval').then(x => !x.approval)"
+        )
+        .await,
+        true
+    );
+    b.request(&console).await;
+    assert!(t.devices().await.is_empty());
+    if let Ok(path) = std::env::var("APPROVAL_PREVIEW") {
+        let shot = b
+            .cdp("/approve.html", "Page.captureScreenshot", json!({}))
+            .await;
+        std::fs::write(path, shot["data"].as_str().unwrap()).unwrap();
+    }
+    b.js(
+        "/approve.html",
+        "document.querySelector('#cancel').click();true",
+    )
+    .await;
+    sleep(Duration::from_millis(250)).await;
+    b.js(&console, "window.dispatchEvent(new Event('focus'))")
+        .await;
+    b.wait_for_state(&console, "unpaired").await;
+    assert!(t.devices().await.is_empty());
+    b.request(&console).await;
+    b.accept(&console).await;
+    assert_eq!(t.devices().await.len(), 1);
+    assert_eq!(b.js(&console,"document.querySelector('#pair').hidden && document.querySelector('#local-title').textContent==='Work'").await,true);
+    assert_eq!(
+        b.js("/agent-worker.js", "chrome.action.getBadgeText({})")
+            .await,
+        ""
+    );
+    assert_eq!(
+        b.js(
+            &console,
+            r#"document.dispatchEvent(new Event('browser-agent:present'));
+        !document.querySelector('#update').hidden && document.querySelector('#pair').hidden"#
+        )
+        .await,
+        true
+    );
     // Simulate an absent local extension with an already connected remote browser.
     assert_eq!(b.js(&console,r#"new Promise(resolve=>{
         document.addEventListener("browser-agent:check", e=>e.stopImmediatePropagation(), {capture:true,once:true});
@@ -372,11 +476,7 @@ async fn scenario() {
     })"#).await,true);
     b.js(&console, "window.dispatchEvent(new Event('focus'))")
         .await;
-    assert_eq!(
-        b.js(&console, "document.querySelector('#install').hidden")
-            .await,
-        true
-    );
+    b.wait_for_state(&console, "connected").await;
     let mut target = Value::Null;
     for kind in ["normal", "popup"] {
         let info=b.js("/agent-worker.js",&format!("chrome.windows.create({{type:'{kind}',url:'{base}/{kind}'}}).then(w=>[w.id,w.tabs[0].id])")).await;
@@ -534,9 +634,31 @@ async fn scenario() {
         t.call("tabs", json!({"device_id":first["id"]})).await["isError"],
         true
     );
+    b.js(&console, "window.dispatchEvent(new Event('focus'))")
+        .await;
+    b.wait_for_state(&console, "paused").await;
+    b.request(&console).await;
+    b.accept(&console).await;
+    b.js(
+        "/agent-worker.js",
+        "chrome.storage.local.set({offline:true})",
+    )
+    .await;
+    b.js(&console, "window.dispatchEvent(new Event('focus'))")
+        .await;
+    b.wait_for_state(&console, "offline").await;
+    b.request(&console).await;
+    b.accept(&console).await;
+    assert_eq!(t.devices().await.len(), 2);
     assert_eq!(
         t.api("revoke", json!({"id":first["id"]})).await.status(),
         200
     );
     assert_eq!(t.devices().await.len(), 1);
+    b.wait_for_state(&console, "revoked").await;
+    b.request(&console).await;
+    b.accept(&console).await;
+    let registrations = t.devices().await;
+    assert_eq!(registrations.len(), 2);
+    assert!(registrations.iter().all(|d| d["id"] != first["id"]));
 }

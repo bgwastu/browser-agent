@@ -1,3 +1,4 @@
+import { pair } from "./pairing.js";
 const $ = (id) => document.getElementById(id);
 const store = chrome.storage.local;
 const s = await store.get(null);
@@ -11,37 +12,21 @@ $("code").oninput = () => {
 $("pair").onsubmit = async (e) => {
   e.preventDefault();
   try {
-    const url = new URL($("code").value.trim());
-    if (
-      !url.hash ||
-      !(
-        url.protocol === "https:" ||
-        (url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname))
-      )
-    )
-      throw Error("Invalid pairing string");
-    const label = $("name").value.trim();
-    const res = await fetch(url.origin + "/api/pair", {
-      method: "POST",
-      redirect: "error",
-      credentials: "omit",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ label, code: url.hash.slice(1) }),
-    });
-    if (!res.ok) throw Error("Pairing failed (" + res.status + "). Create a fresh code.");
-    await store.set({
-      device: { ...(await res.json()), label, origin: url.origin },
-      offline: false,
-      paused: false,
+    $("pair").querySelector("button").disabled = true;
+    await navigator.locks.request("browser-agent-pair", async () => {
+      if ((await store.get("device")).device) throw Error("Already paired. Reopen the extension.");
+      await pair($("code").value, $("name").value);
     });
     location.reload();
   } catch (e) {
     $("error").textContent = e.message;
+  } finally {
+    $("pair").querySelector("button").disabled = false;
   }
 };
 if (s.device) {
   $("connected").hidden = false;
-  $("pair").hidden = true;
+  $("setup").hidden = true;
   $("device").textContent = s.device.label + "\n" + s.device.origin + "\n" + s.device.id;
   for (const id of ["main", "files", "overlay", "dialogs"]) {
     $(id).checked = s[id] ?? id === "overlay";

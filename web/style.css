@@ -222,3 +222,49 @@ details button {
     display: none;
   }
 }
+
+#local {
+  margin: 0 0 48px;
+}
+#local .grow {
+  flex: 1 1 250px;
+  overflow-wrap: anywhere;
+}
+#local p {
+  margin: 4px 0 0;
+}
+#update {
+  display: inline-block;
+  color: inherit;
+  margin-top: 12px;
+}
+#manual {
+  background: transparent;
+  color: var(--quiet);
+}
+#local[data-state="connecting"] #hint,
+#local[data-state="checking"] #hint,
+#local[data-state="waiting"] #hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#local:is([data-state="connecting"], [data-state="checking"], [data-state="waiting"]) #hint::before {
+  content: "";
+  height: 12px;
+  width: 12px;
+  border: 2px solid var(--soft);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #local #hint::before {
+    animation: none !important;
+  }
+}

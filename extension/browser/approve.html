@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Browser Agent confirmation</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body class="approval">
+    <header><img src="icons/icon-48.png" width="32" alt="" />Browser Agent</header>
+    <h1 id="title">Confirm browser access</h1>
+    <strong id="origin"></strong>
+    <p id="help"></p>
+    <form id="approval">
+      <label id="label" hidden
+        >Browser name<input id="name" required maxlength="40" pattern=".*\S.*"
+      /></label>
+      <p id="error" role="alert"></p>
+      <footer>
+        <button id="cancel" class="quiet" type="button">Cancel</button
+        ><button id="accept" disabled>Confirm</button>
+      </footer>
+    </form>
+    <script type="module" src="approve.js"></script>
+  </body>
+</html>

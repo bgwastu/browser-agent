@@ -1,8 +1,10 @@
+import { browserName, serverUrl } from "./pairing.js";
 import init, { check_request } from "./protocol.js";
 import { execute } from "./driver.js";
 
 const ready = init({ module_or_path: chrome.runtime.getURL("protocol_bg.wasm") });
 const queues = new Map();
+const revoked = "Access revoked. Pair again";
 let socket,
   retry,
   generation = 0,
@@ -12,8 +14,6 @@ let socket,
 function status(message) {
   state = message;
   chrome.action.setTitle({ title: "Browser Agent " + message });
-  chrome.action.setBadgeBackgroundColor({ color: message === "Connected" ? "#177862" : "#8a4d24" });
-  chrome.action.setBadgeText({ text: message === "Connected" ? "ON" : message === "Paused" ? "II" : "–" });
 }
 async function heartbeat(ws) {
   const { paused, device } = await chrome.storage.local.get(["paused", "device"]);
@@ -82,7 +82,7 @@ async function connect() {
       body: JSON.stringify({ id: device.id }),
     });
     if (gen !== generation) return;
-    if (res.status === 401) return status("Access revoked. Pair again");
+    if (res.status === 401) return status(revoked);
     if (!res.ok)
       return again(gen, res.status === 409 ? "Device already connected" : "Ticket error " + res.status);
     const { ticket } = await res.json();
@@ -91,7 +91,7 @@ async function connect() {
     const active = new Set();
     const deadline = setTimeout(() => ws.close(), 12000);
     ws.onopen = async () => {
-      const browser = navigator.brave ? "Brave" : navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome";
+      const browser = browserName();
       ws.send(
         JSON.stringify({
           ticket,
@@ -167,3 +167,71 @@ function inventoryChanged() {
 chrome.tabs.onCreated.addListener(inventoryChanged);
 chrome.tabs.onRemoved.addListener(inventoryChanged);
 chrome.tabs.onAttached.addListener(inventoryChanged);
+
+// All status and actions are derived from the sender and trusted storage.
+// Do not disclose IDs to a page that doesn't already know them.
+async function profile(msg, sender) {
+  const origin = serverUrl(sender.origin).origin;
+  if (origin !== new URL(sender.url).origin) throw Error("Invalid origin");
+  const { device, offline, paused } = await chrome.storage.local.get(["device", "offline", "paused"]);
+  if (device && device.origin !== origin) return { state: "elsewhere" };
+  let mode = "unpaired";
+  if (device) {
+    if (state === revoked) mode = "revoked";
+    else if (offline) mode = "offline";
+    else if (paused) mode = "paused";
+    else if (state === "Connected" && socket?.readyState === WebSocket.OPEN) mode = "connected";
+    else if (state === "Connecting") mode = "connecting";
+    else mode = "retry";
+  }
+  const { approval } = await chrome.storage.session.get("approval");
+  if (
+    approval?.windowId &&
+    approval.expires > Date.now() &&
+    approval.documentId === sender.documentId &&
+    approval.mode === mode &&
+    approval.deviceId === device?.id
+  ) {
+    const existing = await chrome.windows.get(approval.windowId).catch(() => null);
+    if (existing) {
+      if (msg.type === "request-approval") await chrome.windows.update(existing.id, { focused: true });
+      return { state: "waiting" };
+    }
+  }
+  const summary = { state: mode };
+  if (msg.type === "profile") {
+    if (device && msg.ids?.includes(device.id)) summary.id = device.id;
+    return summary;
+  }
+  if (!["unpaired", "revoked", "offline", "paused", "retry"].includes(mode)) return summary;
+  const nonce = crypto.randomUUID();
+  await chrome.storage.session.set({
+    approval: {
+      nonce,
+      origin,
+      mode,
+      deviceId: device?.id,
+      documentId: sender.documentId,
+      tabId: sender.tab.id,
+      expires: Date.now() + 120000,
+    },
+  });
+  const win = await chrome.windows.create({
+    url: chrome.runtime.getURL("approve.html#" + nonce),
+    type: "popup",
+    width: 460,
+    height: 500,
+    focused: true,
+  });
+  const { approval: pending } = await chrome.storage.session.get("approval");
+  if (pending?.nonce === nonce)
+    await chrome.storage.session.set({ approval: { ...pending, windowId: win.id } });
+  return { state: "waiting" };
+}
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (!sender.tab || sender.frameId !== 0 || !["profile", "request-approval"].includes(msg.type)) return;
+  profile(msg, sender)
+    .then(reply)
+    .catch(() => reply({ state: "unavailable" }));
+  return true;
+});

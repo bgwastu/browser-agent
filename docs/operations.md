@@ -6,7 +6,8 @@ The Rust service embeds the console. The extension runs a local WebAssembly buil
 
 | Setting | Purpose |
 | --- | --- |
-| ADMIN_KEY | Console login, separate from MCP. Use the generated 256-bit key. |
+| ADMIN_KEY | Console login. Use the generated 256-bit key. |
+| ALLOW_SHARED_KEY | Defaults to false. Set to true to allow identical admin and MCP keys of at least 20 printable ASCII characters without spaces. Every MCP client then has admin access. |
 | MCP_KEY | Bearer credential for POST /mcp. Trusted clients share access to all devices. |
 | BIND | Listen address, default 127.0.0.1:3000 |
 | ORIGIN | Exact external origin without a trailing slash. Use HTTPS except on loopback. |
@@ -36,4 +37,6 @@ Run `cargo test --workspace --locked` and `cargo clippy --workspace --all-target
 
 Pushes to main run the Rust and browser checks, render the extension icons from the SVG with librsvg, and smoke-test native Linux images for AMD64 and ARM64. The publish job creates a GitHub release containing the unpacked extension ZIP and a multi-platform container at `ghcr.io/bgwastu/browser-agent` tagged with the commit SHA and `latest`. Use `make icons` after changing the SVG locally.
 
-The console checks for the extension in the current browser profile independently of the device list. Detection uses a presence event only. It grants no permissions. If detection fails, enable the extension on the console site and reload the page.
+The console checks for the extension in the current browser profile independently of the device list. Choose **Pair this browser**, verify the server address in the extension and confirm within two minutes. The extension requests a one-time code only after confirmation. Use **Pair with a code** to connect another profile.
+
+If detection fails, enable the extension on the console site and reload the page. For an unpacked extension update, replace the files in its existing folder, reload Browser Agent on the Extensions page and refresh the console. This keeps the existing registration.

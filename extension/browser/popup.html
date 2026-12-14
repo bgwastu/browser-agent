@@ -2,19 +2,27 @@
 <link rel="stylesheet" href="popup.css" />
 <header><img src="icons/icon-48.png" width="32" alt="" />Browser Agent</header>
 <p id="state" role="status"></p>
-<form id="pair">
-  <label
-    >Pairing string<input
-      id="code"
-      type="password"
-      required
-      autocomplete="off"
-      placeholder="Paste from console"
-  /></label>
-  <small id="destination"></small>
-  <label>Device name<input id="name" maxlength="40" value="My browser" required /></label>
-  <button>Pair browser</button>
-</form>
+<section id="setup">
+  <p>
+    Open your dashboard and choose <strong>Pair this browser</strong>. You’ll confirm the server address here.
+  </p>
+  <details>
+    <summary>Pair with a code</summary>
+    <form id="pair">
+      <label
+        >Pairing code<input
+          id="code"
+          type="password"
+          required
+          autocomplete="off"
+          placeholder="Paste from console"
+      /></label>
+      <small id="destination"></small>
+      <label>Device name<input id="name" maxlength="40" value="My browser" required /></label>
+      <button>Pair browser</button>
+    </form>
+  </details>
+</section>
 <section id="connected" hidden>
   <small id="device"></small>
   <p><button id="pause">Pause all</button> <button id="disconnect"></button></p>

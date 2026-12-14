@@ -342,6 +342,25 @@ fn routes(a: Shared) -> Router {
         .merge(mcp::service(a.clone()))
         .layer(middleware::from_fn_with_state(a, guard))
 }
+fn valid_keys(admin: &str, mcp: &str, shared: bool) -> bool {
+    if admin == mcp {
+        shared && admin.len() >= 20 && admin.bytes().all(|b| b.is_ascii_graphic())
+    } else {
+        admin.len() >= 32 && mcp.len() >= 32
+    }
+}
+
+#[test]
+fn shared_keys_require_explicit_opt_in() {
+    let long = "x".repeat(32);
+    let shared = "s".repeat(22);
+    assert!(valid_keys(&long, &"y".repeat(32), false));
+    assert!(!valid_keys(&long, &long, false));
+    assert!(!valid_keys(&shared, &long, true));
+    assert!(!valid_keys("short", "short", true));
+    assert!(valid_keys(&shared, &shared, true));
+}
+
 #[tokio::main]
 async fn main() {
     if env::args().nth(1).as_deref() == Some("keys") {
@@ -350,9 +369,10 @@ async fn main() {
     }
     let admin = env::var("ADMIN_KEY").expect("Set ADMIN_KEY");
     let mcp = env::var("MCP_KEY").expect("Set MCP_KEY");
+    let shared = env::var("ALLOW_SHARED_KEY").as_deref() == Ok("true");
     assert!(
-        admin.len() >= 32 && mcp.len() >= 32 && admin != mcp,
-        "Use distinct keys of at least 32 characters"
+        valid_keys(&admin, &mcp, shared),
+        "Use distinct keys of at least 32 bytes or explicitly enable a shared key of at least 20 bytes"
     );
     let addr = env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let origin = env::var("ORIGIN").unwrap_or_else(|_| format!("http://{addr}"));
