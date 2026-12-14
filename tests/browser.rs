@@ -266,7 +266,7 @@ impl Browser {
                 "--disable-extensions-except={}",
                 extension.display()
             ))
-            .arg(&t.base)
+            .arg("about:blank")
             .spawn()
             .unwrap();
         let mut chrome = Process(child);
@@ -286,20 +286,24 @@ impl Browser {
         b.target("/agent-worker.js").await;
         b
     }
+    async fn new_tab(&self, t: &Test, url: &str) {
+        t.client
+            .put(format!("http://127.0.0.1:{}/json/new?{url}", self.port))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        self.target(url).await;
+    }
     async fn open(t: &Test, name: &str) -> Self {
         let b = Self::launch(t, name).await;
-        let port = b.port;
         let worker = b.target("/agent-worker.js").await;
         let url = worker["url"]
             .as_str()
             .unwrap()
             .replace("agent-worker.js", "popup.html");
-        t.client
-            .put(format!("http://127.0.0.1:{port}/json/new?{url}"))
-            .send()
-            .await
-            .unwrap();
-        b.target("popup.html").await;
+        b.new_tab(t, &url).await;
         sleep(Duration::from_millis(300)).await;
         let pair = t.code().await;
         b.js("popup.html",&format!("document.querySelector('#name').value='{name}';document.querySelector('#code').value='{pair}';document.querySelector('#pair').requestSubmit();true")).await;
@@ -431,8 +435,11 @@ async fn scenario() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let b = Browser::launch(&t, "Work").await;
     let console = format!("{}/", t.base);
+    // Create the dashboard only after the extension worker is running.
+    b.new_tab(&t, &console).await;
+    b.js(&console, "document.readyState === 'complete' || new Promise(r => window.addEventListener('load', () => r(true), {once:true}))").await;
     b.js(&console,&format!("document.querySelector('#key').value='{}';document.querySelector('#login').requestSubmit();true",t.admin)).await;
-    sleep(Duration::from_millis(400)).await;
+    b.wait_for_state(&console, "unpaired").await;
     assert_eq!(
         b.js(&console, "document.querySelector('#home').hidden")
             .await,
@@ -446,7 +453,6 @@ async fn scenario() {
         .await,
         true
     );
-    b.wait_for_state(&console, "unpaired").await;
     b.js(&console, "document.querySelector('#pair').click();true")
         .await;
     sleep(Duration::from_millis(150)).await;
@@ -460,12 +466,6 @@ async fn scenario() {
     );
     b.request(&console).await;
     assert!(t.devices().await.is_empty());
-    if let Ok(path) = std::env::var("APPROVAL_PREVIEW") {
-        let shot = b
-            .cdp("/approve.html", "Page.captureScreenshot", json!({}))
-            .await;
-        std::fs::write(path, shot["data"].as_str().unwrap()).unwrap();
-    }
     b.js(
         "/approve.html",
         "document.querySelector('#cancel').click();true",
