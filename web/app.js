@@ -78,7 +78,6 @@ const states = {
   connecting: ["Connecting to this server…"],
   connected: ["Connected and ready for an agent."],
   paused: ["Paused. Agents cannot start new actions.", "Resume access"],
-  offline: ["Disconnected. Your pairing is saved.", "Reconnect"],
   retry: ["The extension lost its connection. Retrying automatically.", "Retry now"],
   revoked: ["Access was revoked. Pair again to restore access.", "Pair again"],
   elsewhere: ["This profile is paired with another server. Unpair it in the extension before switching."],

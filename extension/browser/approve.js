@@ -59,8 +59,6 @@ if (!valid(approval, device)) {
           await pair(answer.pair, $("name").value, origin);
         } else if (mode === "paused") {
           await chrome.storage.local.set({ paused: false });
-        } else if (mode === "offline") {
-          await chrome.storage.local.set({ offline: false });
         } else {
           await chrome.runtime.sendMessage({ type: "retry" });
         }

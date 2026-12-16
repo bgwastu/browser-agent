@@ -19,7 +19,6 @@ import {
 } from "./page.js";
 import { overlay } from "./overlay.js";
 import { diff } from "./protocol.js";
-const OVERLAY_KEY = "overlay";
 const CDP_VERSION = "1.3";
 const CDP_TIMEOUT_MS = 10_000;
 /** Chrome can leave an attach unanswered while another extension's frame takes the tab over. */
@@ -51,13 +50,6 @@ function message(error) {
 /** How long the frame and pill stay after the agent's last call on a tab. */
 const LINGER_MS = 15_000;
 class StoppedError extends Error {}
-let overlayOn = true;
-void chrome.storage.local.get(OVERLAY_KEY).then((stored) => {
-  overlayOn = stored[OVERLAY_KEY] !== false;
-});
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && OVERLAY_KEY in changes) overlayOn = changes[OVERLAY_KEY]?.newValue !== false;
-});
 /** Tabs whose page the user pressed Stop on: no calls until they press Resume. */
 const stoppedTabs = new Set();
 // Browser-session metadata survives service worker restarts, never a browser restart.
@@ -87,12 +79,6 @@ chrome.runtime.onMessage.addListener((req, sender) => {
     );
   }
 });
-let autoAccept = false;
-chrome.storage.local.get("dialogs").then((s) => (autoAccept = !!s.dialogs));
-chrome.storage.onChanged.addListener((c) => {
-  if (c.dialogs) autoAccept = !!c.dialogs.newValue;
-});
-
 function stoppedError(tabId) {
   return new StoppedError(
     `The user pressed Stop on tab ${tabId}, so it is off limits until they press Resume on the page. ` +
@@ -101,7 +87,6 @@ function stoppedError(tabId) {
 }
 /** Runs an overlay command; pages the extension cannot script (chrome://, the web store) simply have none. */
 async function overlayCommand(tabId, command) {
-  if (!overlayOn) return null;
   const run = chrome.scripting
     .executeScript({ target: { tabId }, func: overlay, args: [command] })
     .then(([frame]) => frame?.result ?? null)
@@ -111,10 +96,6 @@ async function overlayCommand(tabId, command) {
 }
 /** Shows that the agent is using the tab, and learns whether the user stopped it there. Throws if they did. */
 async function present(tabId, agent, busy) {
-  if (!overlayOn) {
-    if (busy && stoppedTabs.has(tabId)) throw stoppedError(tabId);
-    return;
-  }
   const state = await overlayCommand(tabId, {
     op: "show",
     label: agent,
@@ -389,18 +370,18 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     recordEvent(tabId, method, params ?? {});
     return;
   }
-  // Only alerts are accepted automatically by default.
+  // Every dialog is accepted, so the page never waits on one; the action's result says what it asked.
   const event = params ?? {};
   const log = dialogLog.get(tabId) ?? [];
   log.push({
-    accepted: autoAccept || event.type === "alert",
+    accepted: true,
     type: event.type ?? "alert",
     message: event.message ?? "",
   });
   dialogLog.set(tabId, log);
   void chrome.debugger
     .sendCommand({ tabId }, "Page.handleJavaScriptDialog", {
-      accept: autoAccept || event.type === "alert",
+      accept: true,
       promptText: event.defaultPrompt ?? "",
     })
     .catch(() => undefined);
@@ -1578,13 +1559,8 @@ function allowed(tab) {
   }
   return true;
 }
-function preflight(request, settings) {
+function preflight(request) {
   const { params: p, method } = request;
-
-  if (method === "eval" && p.world === "main" && !settings.main)
-    throw Error("Enable main-world evaluation in the extension");
-  if (method === "upload" && p.files.some((f) => f.url || f.path) && !settings.files)
-    throw Error("Enable file paths and downloads in the extension");
   if (method === "navigate" && !["back", "forward", "reload"].includes(p.url)) {
     if (!/^https?:/i.test(p.url) || !allowed({ url: p.url }))
       throw Error("Use an HTTP(S) page outside the management origin");
@@ -1653,7 +1629,7 @@ export async function execute(request, settings, active) {
     throw Error("Only tabs opened by this agent can be closed");
   for (const [i, step] of plan.entries()) {
     try {
-      preflight(step, settings);
+      preflight(step);
     } catch (e) {
       throw Error(`Step ${i + 1} (${step.method}): ${message(e)}`);
     }

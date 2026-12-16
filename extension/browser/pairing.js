@@ -40,7 +40,6 @@ export async function pair(raw, label, expectedOrigin) {
   if (!id || !credential) throw Error("The server did not return a device credential.");
   await chrome.storage.local.set({
     device: { id, credential, origin: url.origin, label: label.trim() },
-    offline: false,
     paused: false,
   });
 }

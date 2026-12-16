@@ -44,7 +44,7 @@ async function queue(ws, msg, active) {
     queues.set(tab, lock);
     await previous;
     if (!current()) return;
-    const settings = await chrome.storage.local.get(["device", "paused", "main", "files"]);
+    const settings = await chrome.storage.local.get(["device", "paused"]);
     if (!current()) return;
     const result = await execute(msg, settings, current);
     const data = JSON.stringify({ id: msg.id, result });
@@ -70,8 +70,8 @@ async function connect() {
   const gen = generation;
   connecting = true;
   try {
-    const { device, offline } = await chrome.storage.local.get(["device", "offline"]);
-    if (!device || offline) return status(device ? "Disconnected" : "Pair a browser");
+    const { device } = await chrome.storage.local.get("device");
+    if (!device) return status("Pair a browser");
     status("Connecting");
     // HTTPS preflight avoids opening a worker WebSocket behind an auth challenge.
     const res = await fetch(device.origin + "/api/ticket", {
@@ -138,7 +138,7 @@ function reconnect() {
 }
 chrome.storage.onChanged.addListener((c, area) => {
   if (area !== "local") return;
-  if (c.device || c.offline) reconnect();
+  if (c.device) reconnect();
   else if (c.paused && socket) void heartbeat(socket);
 });
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
@@ -174,12 +174,11 @@ chrome.tabs.onAttached.addListener(inventoryChanged);
 async function profile(msg, sender) {
   const origin = serverUrl(sender.origin).origin;
   if (origin !== new URL(sender.url).origin) throw Error("Invalid origin");
-  const { device, offline, paused } = await chrome.storage.local.get(["device", "offline", "paused"]);
+  const { device, paused } = await chrome.storage.local.get(["device", "paused"]);
   if (device && device.origin !== origin) return { state: "elsewhere" };
   let mode = "unpaired";
   if (device) {
     if (state === revoked) mode = "revoked";
-    else if (offline) mode = "offline";
     else if (paused) mode = "paused";
     else if (state === "Connected" && socket?.readyState === WebSocket.OPEN) mode = "connected";
     else if (state === "Connecting") mode = "connecting";
@@ -204,7 +203,7 @@ async function profile(msg, sender) {
     if (device && msg.ids?.includes(device.id)) summary.id = device.id;
     return summary;
   }
-  if (!["unpaired", "revoked", "offline", "paused", "retry"].includes(mode)) return summary;
+  if (!["unpaired", "revoked", "paused", "retry"].includes(mode)) return summary;
   const nonce = crypto.randomUUID();
   await chrome.storage.session.set({
     approval: {

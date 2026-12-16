@@ -25,16 +25,11 @@
 </section>
 <section id="connected" hidden>
   <small id="device"></small>
-  <p><button id="pause">Pause all</button> <button id="disconnect"></button></p>
-  <button class="quiet" id="console">Console</button> <button class="quiet" id="retry">Retry</button>
-  <button class="quiet" id="forget">Unpair</button>
+  <p>
+    <button id="pause">Pause all</button> <button class="quiet" id="console">Console</button>
+    <button class="quiet" id="forget">Unpair</button>
+  </p>
   <p><button hidden id="resume">Resume this tab</button></p>
-  <hr />
-  <label><input id="overlay" type="checkbox" /> Show cursor and Stop control</label>
-  <label><input id="dialogs" type="checkbox" /> Accept confirmation dialogs</label>
-  <label><input id="main" type="checkbox" /> Allow main-world scripts</label>
-  <label><input id="files" type="checkbox" /> Allow file paths and URL uploads</label>
 </section>
 <p id="error" role="alert"></p>
-<small id="check"></small>
 <script type="module" src="popup.js"></script>

@@ -25,7 +25,7 @@ cargo run --locked
 3. Choose **Pair this browser**, check the server address and confirm in the extension. For a different profile, choose **Pair with a code**.
 4. Choose **Connect agent** and replace the placeholder in your client's configuration with `MCP_KEY`.
 
-**Only connect trusted agents.** They can read and change signed-in pages. Use a dedicated browser profile and keep your keys private.
+**Only connect trusted agents.** They can read and change signed-in pages, run scripts in them, upload any file on your computer by path, and every confirmation dialog they trigger is accepted. Use a dedicated browser profile and keep your keys private.
 
 For Docker, run `docker compose up --build -d` with the generated keys. For remote access set `ORIGIN` to the external HTTPS origin without a trailing slash. Preserve the Host header, upgrade WebSockets on `/ext` and disable buffering for `/api/events`. Keep the internal port private.
 

@@ -17,7 +17,7 @@ label {
   display: block;
   margin: 12px 0;
 }
-input:not([type="checkbox"]) {
+input {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -39,11 +39,6 @@ button {
   background: transparent;
   color: inherit;
 }
-hr {
-  border: 0;
-  border-top: 1px solid #8c8c9033;
-  margin: 16px 0;
-}
 small {
   opacity: 0.8;
   overflow-wrap: anywhere;
@@ -51,7 +46,6 @@ small {
 #error {
   color: #db6344;
 }
-#check,
 #device {
   display: block;
   white-space: pre-line;

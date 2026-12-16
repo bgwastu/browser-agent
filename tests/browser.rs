@@ -664,9 +664,6 @@ async fn scenario() {
     .await;
     let report = t.dir.path().join("report.txt");
     std::fs::write(&report, "Hi").unwrap();
-    // Paths are off until the user allows them in the extension.
-    b.js("/agent-worker.js", "chrome.storage.local.set({files:true})")
-        .await;
     assert!(
         t.tool(
             "upload",
@@ -687,13 +684,13 @@ async fn scenario() {
         )
         .await;
     assert_eq!(shot["content"][0]["type"], "image", "{shot}");
-    let denied = t
-        .call(
+    let main = t
+        .tool(
             "eval",
-            json!({"tab_id":id,"world":"main","code":"return 42"}),
+            json!({"tab_id":id,"world":"main","code":"return confirm('Sure?')"}),
         )
         .await;
-    assert_eq!(denied["isError"], true);
+    assert!(main.contains(r#""value":true"#), "{main}");
     assert_eq!(
         t.call("navigate", json!({"url":base,"window_id":-999}))
             .await["isError"],
@@ -766,16 +763,6 @@ async fn scenario() {
     b.js(&console, "window.dispatchEvent(new Event('focus'))")
         .await;
     b.wait_for_state(&console, "paused").await;
-    b.request(&console).await;
-    b.accept(&console).await;
-    b.js(
-        "/agent-worker.js",
-        "chrome.storage.local.set({offline:true})",
-    )
-    .await;
-    b.js(&console, "window.dispatchEvent(new Event('focus'))")
-        .await;
-    b.wait_for_state(&console, "offline").await;
     b.request(&console).await;
     b.accept(&console).await;
     assert_eq!(t.devices().await.len(), 2);
