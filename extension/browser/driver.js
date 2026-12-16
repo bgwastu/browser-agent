@@ -1,5 +1,4 @@
 import {
-  blurField,
   domClick,
   evictFrames,
   findRef,
@@ -12,7 +11,6 @@ import {
   pointAt,
   putFiles,
   readValue,
-  restoreFocus,
   scrollKey,
   selectOption,
   setValue,
@@ -46,7 +44,7 @@ class InterruptedError extends Error {
   }
 }
 /** Commands that change nothing in the page, so running one twice is harmless. */
-const REPEATABLE = /^(\w+\.enable|Page\.(getFrameTree|createIsolatedWorld|setWebLifecycleState|captureScreenshot)|Emulation\.\w+|Network\.getResponseBody|Input\.setInterceptDrags)$/;
+const REPEATABLE = /^(\w+\.enable|Page\.(getFrameTree|createIsolatedWorld|setWebLifecycleState|captureScreenshot|startScreencast|stopScreencast)|Emulation\.\w+|Network\.getResponseBody|Input\.setInterceptDrags)$/;
 function message(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1156,19 +1154,16 @@ async function openTab(url, group, windowId, owner) {
 }
 // ---------------------------------------------------------------- methods
 /**
- * Runs a capture on a tab that may draw. A background tab without focus emulation may not, so it is on for
- * this one command, with no field focused to bring another extension's frame back.
+ * Takes a picture. A background tab without focus emulation may not be drawing, so a screencast runs
+ * meanwhile to make it: turning emulation on would focus the field again and bring a frame back.
  */
 async function drawn(tabId, capture) {
   if (!unfocused.has(tabId) || (await chrome.tabs.get(tabId)).active) return capture();
-  const emulate = (enabled) => cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled });
-  await evaluate(tabId, blurField);
+  await cdp(tabId, "Page.startScreencast", { format: "jpeg", quality: 10, maxWidth: 16, maxHeight: 16 });
   try {
-    await emulate(true);
     return await capture();
   } finally {
-    await emulate(false).catch(() => {});
-    await evaluate(tabId, restoreFocus).catch(() => {});
+    await cdp(tabId, "Page.stopScreencast").catch(() => {});
   }
 }
 async function dispatch(request) {
