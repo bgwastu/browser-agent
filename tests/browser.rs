@@ -680,14 +680,13 @@ async fn scenario() {
             .await
             .contains("Fixture")
     );
-    assert_eq!(
-        t.call(
+    let shot = t
+        .call(
             "screenshot",
-            json!({"tab_id":id,"quality":60,"max_edge":512})
+            json!({"tab_id":id,"quality":60,"max_edge":512}),
         )
-        .await["content"][0]["type"],
-        "image"
-    );
+        .await;
+    assert_eq!(shot["content"][0]["type"], "image", "{shot}");
     let denied = t
         .call(
             "eval",

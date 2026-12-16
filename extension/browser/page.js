@@ -652,6 +652,18 @@ export function isFocused(ref) {
   const element = findRef(ref);
   return element !== null && element.getRootNode().activeElement === element;
 }
+/** Takes focus off a form field, noting which, for restoreFocus. */
+export function blurField() {
+  let active = document.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  if (!active?.matches("input, textarea, select, [contenteditable]")) return;
+  window.__agentBlurred = active;
+  active.blur();
+}
+export function restoreFocus() {
+  window.__agentBlurred?.focus({ preventScroll: true });
+  delete window.__agentBlurred;
+}
 /** The field's current value. */
 export function readValue(ref) {
   const element = findRef(ref);

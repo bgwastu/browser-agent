@@ -1,4 +1,5 @@
 import {
+  blurField,
   domClick,
   evictFrames,
   findRef,
@@ -11,6 +12,7 @@ import {
   pointAt,
   putFiles,
   readValue,
+  restoreFocus,
   scrollKey,
   selectOption,
   setValue,
@@ -1153,6 +1155,22 @@ async function openTab(url, group, windowId, owner) {
   return tabId;
 }
 // ---------------------------------------------------------------- methods
+/**
+ * Runs a capture on a tab that may draw. A background tab without focus emulation may not, so it is on for
+ * this one command, with no field focused to bring another extension's frame back.
+ */
+async function drawn(tabId, capture) {
+  if (!unfocused.has(tabId) || (await chrome.tabs.get(tabId)).active) return capture();
+  const emulate = (enabled) => cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled });
+  await evaluate(tabId, blurField);
+  try {
+    await emulate(true);
+    return await capture();
+  } finally {
+    await emulate(false).catch(() => {});
+    await evaluate(tabId, restoreFocus).catch(() => {});
+  }
+}
 async function dispatch(request) {
   const { agent } = request;
   switch (request.method) {
@@ -1482,16 +1500,18 @@ async function dispatch(request) {
       }
       await overlayCommand(tabId, { op: "hide" });
       try {
-        const shot = await cdp(
-          tabId,
-          "Page.captureScreenshot",
-          {
-            format: "jpeg",
-            quality: params.quality ?? 80,
-            captureBeyondViewport: false,
-            clip: screenshotClip(area, ref !== null, params.max_edge),
-          },
-          SCREENSHOT_TIMEOUT_MS,
+        const shot = await drawn(tabId, () =>
+          cdp(
+            tabId,
+            "Page.captureScreenshot",
+            {
+              format: "jpeg",
+              quality: params.quality ?? 80,
+              captureBeyondViewport: false,
+              clip: screenshotClip(area, ref !== null, params.max_edge),
+            },
+            SCREENSHOT_TIMEOUT_MS,
+          ),
         );
         return { data: shot.data, mime_type: "image/jpeg" };
       } catch (error) {
