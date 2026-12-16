@@ -169,7 +169,10 @@ function deviceCard(d) {
   details.append(el("summary", summary), el("code", d.id), copy, revoke);
   if (i)
     details.append(
-      el("p", "Extension " + i.extension + " last responded " + count(d.age, "second") + " ago."),
+      el(
+        "p",
+        (i.build ? "Build " + i.build + " last" : "Last") + " responded " + count(d.age, "second") + " ago.",
+      ),
     );
   card.append(row, details);
   return card;

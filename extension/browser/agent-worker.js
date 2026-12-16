@@ -99,7 +99,7 @@ async function connect() {
           protocol: 2,
           browser,
           version: navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1],
-          extension: chrome.runtime.getManifest().version,
+          build: chrome.runtime.getManifest().version_name,
         }),
       );
     };

@@ -515,6 +515,12 @@ async fn scenario() {
     b.request(&console).await;
     b.accept(&console).await;
     assert_eq!(t.devices().await.len(), 1);
+    // The browser says which commit its extension was built from.
+    let manifest = std::fs::read_to_string("extension/dist/manifest.json").unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    let build = manifest["version_name"].as_str().unwrap();
+    assert!(!build.is_empty());
+    assert!(t.tool("status", json!({})).await.contains(build));
     assert_eq!(b.js(&console,"document.querySelector('#pair').hidden && document.querySelector('#local-title').textContent==='Work'").await,true);
     assert_eq!(
         b.js("/agent-worker.js", "chrome.action.getBadgeText({})")

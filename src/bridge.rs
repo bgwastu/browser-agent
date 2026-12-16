@@ -111,7 +111,14 @@ impl App {
             Some("Edge") => "Edge",
             _ => "Chromium",
         };
-        let info = json!({"browser":browser,"version":version("version"),"extension":version("extension")});
+        let build: String = hello["build"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(24)
+            .collect();
+        let info = json!({"browser":browser,"version":version("version"),"build":build});
         {
             let devices = self.devices.lock().unwrap();
             let mut live = self.live.lock().unwrap();

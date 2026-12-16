@@ -56,4 +56,4 @@ Network logs omit query strings, most headers and non-JSON bodies. JSON redactio
 
 ## Development
 
-Run `make test`. To test the unpacked extension with disposable profiles, run `make extension`, set `CHROMIUM` to the Chrome for Testing executable and run `cargo test --locked --test browser -- --ignored --nocapture`. Reload the extension after rebuilding.
+The popup, console and `status` show the commit the extension was built from. Run `make test`. To test the unpacked extension with disposable profiles, run `make extension`, set `CHROMIUM` to the Chrome for Testing executable and run `cargo test --locked --test browser -- --ignored --nocapture`. Reload the extension after rebuilding.

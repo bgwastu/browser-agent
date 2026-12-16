@@ -75,7 +75,7 @@ impl ServerHandler for Browser {
                     .map(|id| match live.get(id) {
                         Some(c) => json!({
                             "device_id": id, "online": true, "browser": c.info["browser"],
-                            "extension": c.info["extension"], "paused": c.info["paused"],
+                            "build": c.info["build"], "paused": c.info["paused"],
                             "pending": c.pending, "queued": c.tx.max_capacity()-c.tx.capacity()
                         }),
                         None => json!({"device_id":id,"online":false}),

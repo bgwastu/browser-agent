@@ -2,6 +2,7 @@ import { pair } from "./pairing.js";
 const $ = (id) => document.getElementById(id);
 const store = chrome.storage.local;
 const s = await store.get(null);
+$("build").textContent = "Build " + chrome.runtime.getManifest().version_name;
 $("code").oninput = () => {
   try {
     $("destination").textContent = "Connect to " + new URL($("code").value.trim()).origin;
