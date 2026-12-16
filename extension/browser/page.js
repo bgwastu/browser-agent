@@ -4,6 +4,45 @@
  * anything outside its own body, except `pageRoots` and `findRef`: driver.js
  * defines both in the page ahead of every call.
  */
+/**
+ * Removes other extensions' frames, now and as they appear, until called with
+ * false. Chrome refuses the debugger on a tab holding one (a password manager's
+ * menu, say), and detaches it when one arrives.
+ */
+export function guardFrames(on) {
+  window.__agentFrameGuard?.disconnect();
+  delete window.__agentFrameGuard;
+  if (!on) return;
+  const options = { subtree: true, childList: true, attributes: true, attributeFilter: ["src"] };
+  const own = chrome.runtime.getURL("");
+  const drop = (element) => {
+    if (!/^(IFRAME|FRAME|EMBED|OBJECT)$/.test(element.tagName)) return;
+    const url = String(element.src || element.data || "");
+    if (url.startsWith("chrome-extension://") && !url.startsWith(own)) element.remove();
+  };
+  const scan = (node) => {
+    if (!(node instanceof Element || node instanceof ShadowRoot)) return;
+    for (const element of [node, ...node.querySelectorAll("*")]) {
+      if (!(element instanceof Element)) continue;
+      drop(element);
+      // Extensions usually hide their frames in closed shadow roots.
+      const shadow = element instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(element) : null;
+      if (shadow) {
+        observer.observe(shadow, options);
+        scan(shadow);
+      }
+    }
+  };
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === "attributes") drop(record.target);
+      else record.addedNodes.forEach(scan);
+    }
+  });
+  window.__agentFrameGuard = observer;
+  observer.observe(document, options);
+  scan(document.documentElement);
+}
 /** The document, every open shadow root and every same-origin frame's document in it, the document first. */
 export function pageRoots() {
   const roots = [document];
@@ -183,6 +222,28 @@ export function snapshotPage(options) {
     if (element.getAttribute("draggable") === "true") return "draggable";
     return null;
   };
+  /** Nodes whose text already names a control or heading, so the outline does not repeat it. */
+  const named = new Set();
+  /** The text an element shows, following slots: a web component's button or heading gets its text that way. */
+  const shownText = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      named.add(node);
+      return node.textContent ?? "";
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE || SKIP.has(node.tagName.toUpperCase()) || !isVisible(node))
+      return "";
+    const assigned = node.tagName === "SLOT" ? node.assignedNodes({ flatten: true }) : [];
+    return Array.from(assigned.length > 0 ? assigned : (node.shadowRoot ?? node).childNodes)
+      .map((child) => {
+        const text = shownText(child);
+        if (child.nodeType === Node.ELEMENT_NODE && roleOf(child) === null && isText(child)) named.add(child);
+        return text;
+      })
+      .join(" ");
+  };
+  /** innerText, which leaves out what a slot or a shadow root shows. */
+  const textIn = (element) =>
+    element.querySelector("slot") || !element.innerText?.trim() ? shownText(element) : element.innerText;
   const nameOf = (element) => {
     const label = element.getAttribute("aria-label");
     if (label !== null && label.trim() !== "") return label;
@@ -225,8 +286,8 @@ export function snapshotPage(options) {
       return area.placeholder || area.title || area.name || "";
     }
     if (element.tagName === "SELECT") return element.getAttribute("title") ?? element.name;
-    const text = element.innerText;
-    if (text !== undefined && text.trim() !== "") return text;
+    const text = textIn(element);
+    if (text.trim() !== "") return text;
     return element.getAttribute("title") ?? element.querySelector("img[alt]")?.getAttribute("alt") ?? "";
   };
   /** For a control with no name (an icon button): what the markup says about it. */
@@ -324,11 +385,15 @@ export function snapshotPage(options) {
     seen.add(ref);
     return ref;
   };
+  /** Nothing to act on inside, so its text says it all. querySelector does not look into shadow roots. */
+  const isText = (element) =>
+    element.querySelector(SPECIAL) === null &&
+    Array.from(element.querySelectorAll("*")).every((child) => child.shadowRoot === null);
   const push = (line) => {
     if (lines.length < MAX_LINES && line.trim() !== "") lines.push(line);
   };
   const visit = (element) => {
-    if (lines.length >= MAX_LINES || SKIP.has(element.tagName.toUpperCase())) return;
+    if (lines.length >= MAX_LINES || SKIP.has(element.tagName.toUpperCase()) || named.has(element)) return;
     // Dropzones and upload buttons hide their file input; list it anyway, so the agent can find it.
     const hiddenFile = !isVisible(element) && element.tagName === "INPUT" && element.type === "file";
     if (!hiddenFile && !isVisible(element)) return;
@@ -366,9 +431,9 @@ export function snapshotPage(options) {
       if (element.tagName === "SELECT") return;
     } else if (role === "heading") {
       const level = /^H([1-6])$/.exec(element.tagName)?.[1] ?? element.getAttribute("aria-level") ?? "";
-      push(`${"#".repeat(Number(level) || 2)} ${clean(element.innerText, 200)}`);
+      push(`${"#".repeat(Number(level) || 2)} ${clean(textIn(element), 200)}`);
       return;
-    } else if (element.tagName === "TR" && element.querySelector(SPECIAL) === null) {
+    } else if (element.tagName === "TR" && isText(element)) {
       const cells = Array.from(element.children)
         .map((cell) => clean(cell.innerText, 80))
         .filter((cell) => cell !== "");
@@ -376,8 +441,8 @@ export function snapshotPage(options) {
       return;
     } else if (
       !CONTAINERS.has(element.tagName) &&
-      element.querySelector(SPECIAL) === null &&
-      element.shadowRoot === null
+      element.shadowRoot === null &&
+      isText(element)
     ) {
       const text = clean(element.innerText, 500);
       if (text !== "") push(element.tagName === "LI" ? `- ${text}` : text);
@@ -387,6 +452,7 @@ export function snapshotPage(options) {
     for (const parent of children) {
       for (const node of Array.from(parent.childNodes)) {
         if (node.nodeType === Node.TEXT_NODE) {
+          if (named.has(node)) continue;
           const text = clean(node.textContent, 300);
           // A combobox's own text is already its name.
           if (text !== "" && !(role === "combobox" && text === clean(nameOf(element), 100))) push(text);

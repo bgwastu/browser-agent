@@ -233,6 +233,30 @@ async fn authentication_and_schema() {
     assert_eq!(t.api("logout", json!({})).await.status(), 200);
     assert_eq!(t.api("code", json!({})).await.status(), 401);
 }
+/// Another extension that puts its own frame on a page's focused field, as password managers do.
+fn neighbor(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("neighbor");
+    std::fs::create_dir_all(&path).unwrap();
+    let manifest = json!({
+        "manifest_version": 3, "name": "Neighbor", "version": "1",
+        "content_scripts": [{"matches": ["http://*/*"], "js": ["content.js"]}],
+        "web_accessible_resources": [{"resources": ["menu.html"], "matches": ["http://*/*"]}],
+    });
+    std::fs::write(path.join("manifest.json"), manifest.to_string()).unwrap();
+    std::fs::write(path.join("menu.html"), "<p>Menu</p>").unwrap();
+    std::fs::write(
+        path.join("content.js"),
+        r#"addEventListener("focusin", () => {
+            const host = document.createElement("div");
+            const frame = document.createElement("iframe");
+            frame.src = chrome.runtime.getURL("menu.html");
+            host.attachShadow({ mode: "closed" }).append(frame);
+            document.documentElement.append(host);
+        });"#,
+    )
+    .unwrap();
+    path
+}
 struct Browser {
     _chrome: Process,
     port: u16,
@@ -241,6 +265,11 @@ impl Browser {
     async fn launch(t: &Test, name: &str) -> Self {
         let profile = t.dir.path().join(name);
         let extension = std::fs::canonicalize("extension/dist").expect("Run make extension first");
+        let extensions = format!(
+            "{},{}",
+            extension.display(),
+            neighbor(t.dir.path()).display()
+        );
         let mut command =
             Command::new(std::env::var("CHROMIUM").expect("Set CHROMIUM to Chrome for Testing"));
         // Hosted Linux runners restrict unprivileged user namespaces. This
@@ -258,11 +287,8 @@ impl Browser {
                 "--remote-debugging-port=0",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--load-extension={}", extension.display()))
-            .arg(format!(
-                "--disable-extensions-except={}",
-                extension.display()
-            ))
+            .arg(format!("--load-extension={extensions}"))
+            .arg(format!("--disable-extensions-except={extensions}"))
             .arg("about:blank")
             .spawn()
             .unwrap();
@@ -428,7 +454,7 @@ async fn scenario() {
     let t = Test::new().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app=axum::Router::new().fallback(||async{axum::response::Html(r#"<title>Fixture</title><main><h1>Invoices</h1><label>Name<input></label><button onclick="document.querySelector('p').textContent='Saved '+document.querySelector('input').value;console.error('saved')">Save</button><p></p><input type="file" aria-label="Report"></main>"#)});
+    let app=axum::Router::new().fallback(||async{axum::response::Html(r#"<title>Fixture</title><main><h1>Invoices</h1><label>Name<input></label><button onclick="document.querySelector('p').textContent='Saved '+document.querySelector('input').value;console.error('saved')">Save</button><p></p><input type="file" aria-label="Report"><div><x-field></x-field></div><x-title>Totals</x-title><x-button><span>Add</span></x-button></main><script>for(const [tag,html] of [['x-field','<input aria-label="Nickname">'],['x-title','<h2><slot></slot></h2>'],['x-button','<button><slot></slot></button>']])document.querySelector(tag).attachShadow({mode:'open'}).innerHTML=html</script>"#)});
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let b = Browser::launch(&t, "Work").await;
     let console = format!("{}/", t.base);
@@ -557,6 +583,13 @@ async fn scenario() {
     let name = find("textbox");
     let save = find("button");
     let file = find("Report");
+    let nickname = find("Nickname");
+    // Text passed through a slot names its heading or button, once.
+    assert!(
+        read.contains("## Totals") && read.contains(r#"button "Add""#),
+        "{read}"
+    );
+    assert!(!read.lines().any(|l| l == "Add" || l == "Totals"), "{read}");
     t.tool("logs", json!({"tab_id":id})).await;
     t.tool(
         "fill",
@@ -564,6 +597,19 @@ async fn scenario() {
     )
     .await;
     t.tool("key", json!({"tab_id":id,"key":"End"})).await;
+    // Focusing a field makes the neighbor add its frame; the tab must stay controllable.
+    t.tool("click", json!({"tab_id":id,"ref":nickname})).await;
+    sleep(Duration::from_millis(500)).await;
+    t.tool(
+        "fill",
+        json!({"tab_id":id,"fields":[{"ref":nickname,"value":"Countess"}]}),
+    )
+    .await;
+    assert!(
+        t.tool("read", json!({"tab_id":id}))
+            .await
+            .contains("Countess")
+    );
     assert!(
         t.tool(
             "click",

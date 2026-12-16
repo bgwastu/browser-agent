@@ -3,6 +3,7 @@ import {
   findRef,
   fieldKind,
   focusRef,
+  guardFrames,
   locateRef,
   mainScroller,
   pageRoots,
@@ -165,6 +166,10 @@ const attached = new Map();
 const worlds = new Map();
 /** Dialogs each tab opened (and the extension accepted) since its current action started. */
 const dialogLog = new Map();
+/** Tabs where the user cancelled the debugger, those Chrome dropped it from (no focus emulation), and those getting it back. */
+const cancelled = new Set();
+const unfocused = new Set();
+const recovering = new Set();
 /** The next ref number per tab, so a new document in the tab does not hand out an earlier page's refs again. */
 const refCounters = new Map();
 /** Per tab, each ref's last outline line without the ref, to find its element again after a re-render. */
@@ -328,12 +333,26 @@ async function startRecording(tabId) {
   await cdp(tabId, "Log.enable").catch(() => undefined);
   await cdp(tabId, "Network.enable", { maxPostDataSize: 20_000 }).catch(() => undefined);
 }
+/** Keeps other extensions' frames out of a tab while the debugger is on it. */
+async function guard(tabId, on) {
+  const run = chrome.scripting
+    .executeScript({
+      target: { tabId, allFrames: true },
+      func: guardFrames,
+      args: [on],
+      injectImmediately: true,
+    })
+    .catch(() => null);
+  await Promise.race([run, sleep(3_000)]);
+}
 function forget(tabId) {
-  attached.delete(tabId);
+  if (attached.delete(tabId)) void guard(tabId, false);
   worlds.delete(tabId);
 }
-chrome.debugger.onDetach.addListener((source) => {
-  if (source.tabId !== undefined) forget(source.tabId);
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId === undefined) return;
+  if (reason === "canceled_by_user") cancelled.add(source.tabId);
+  forget(source.tabId);
 });
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
@@ -367,6 +386,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void restored.then(() => releaseTab(tabId));
   refCounters.delete(tabId);
   refLines.delete(tabId);
+  unfocused.delete(tabId);
+  cancelled.delete(tabId);
   dialogLog.delete(tabId);
   consoleLog.delete(tabId);
   networkLog.delete(tabId);
@@ -375,6 +396,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // A new document replaces the page's isolated world. A call that raced the load recovers in run().
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") worlds.delete(tabId);
+  // Nor does the new document have the old one's guard.
+  if (changeInfo.status && attached.has(tabId)) void guard(tabId, true);
 });
 // Detach from idle tabs, so the browser's debugging bar goes away when agents stop.
 setInterval(() => {
@@ -389,22 +412,28 @@ setInterval(() => {
   }
 }, 15_000);
 async function attach(tabId) {
+  cancelled.delete(tabId);
   if (attached.has(tabId)) {
     attached.set(tabId, Date.now());
     return;
   }
+  await guard(tabId, true);
   try {
     await chrome.debugger.attach({ tabId }, CDP_VERSION);
   } catch (error) {
-    if (!/already attached/i.test(message(error)))
+    if (!/already attached/i.test(message(error))) {
+      await guard(tabId, false);
       throw new Error(`Cannot control this tab: ${message(error)}`);
+    }
     // Our own attachment from before a service worker restart: carry on with it.
   }
   attached.set(tabId, Date.now());
   // Page events report dialogs.
   await cdp(tabId, "Page.enable").catch(() => undefined);
-  // A background tab should behave like a focused, running one.
-  await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
+  // A background tab should behave like a focused, running one. Not where another extension adds a frame
+  // on focus: turning this on focuses the field again, which brings the frame back.
+  if (!unfocused.has(tabId))
+    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
   await cdp(tabId, "Page.setWebLifecycleState", { state: "active" }).catch(() => undefined);
   if (consoleLog.has(tabId)) await startRecording(tabId);
 }
@@ -418,7 +447,37 @@ function ensureActive(tabId) {
   if (paused || (running.has(tabId) && !running.get(tabId)()))
     throw Error("Call paused or cancelled. Check the tab before retrying.");
 }
-async function cdp(tabId, method, params = {}, timeoutMs = CDP_TIMEOUT_MS) {
+/**
+ * Sends a CDP command. Chrome drops the debugger when another extension's frame
+ * arrives, often on focusing a field: take the tab back, guarded, and carry on.
+ * `once` marks a command that must not run twice.
+ */
+async function cdp(tabId, method, params = {}, timeoutMs = CDP_TIMEOUT_MS, once = false) {
+  try {
+    return await send(tabId, method, params, timeoutMs);
+  } catch (error) {
+    const during = /Detached while handling command/i.test(message(error));
+    if (!during && !/Debugger is not attached/i.test(message(error))) throw error;
+    if (recovering.has(tabId)) throw error;
+    recovering.add(tabId);
+    try {
+      // Let onDetach arrive first: it says whether this was the user.
+      await sleep(100);
+      if (cancelled.has(tabId)) throw error;
+      unfocused.add(tabId);
+      attached.delete(tabId);
+      worlds.delete(tabId);
+      await attach(tabId);
+      // The page already got the input that brought the frame in.
+      if (during && method.startsWith("Input.")) return {};
+      if (during && once) throw error;
+      return await send(tabId, method, params, timeoutMs);
+    } finally {
+      recovering.delete(tabId);
+    }
+  }
+}
+async function send(tabId, method, params, timeoutMs) {
   ensureActive(tabId);
   if (attached.has(tabId)) attached.set(tabId, Date.now());
   return new Promise((resolve, reject) => {
@@ -449,9 +508,9 @@ async function worldOf(tabId) {
   return entry;
 }
 /** Evaluates an expression in the tab's isolated world (or the page's own, `main`), returning its value. */
-async function evaluateExpression(tabId, expression, main = false, timeoutMs = CDP_TIMEOUT_MS) {
+async function evaluateExpression(tabId, expression, main = false, timeoutMs = CDP_TIMEOUT_MS, once = false) {
   await attach(tabId);
-  const once = async () => {
+  const run = async () => {
     const response = await cdp(
       tabId,
       "Runtime.evaluate",
@@ -462,6 +521,7 @@ async function evaluateExpression(tabId, expression, main = false, timeoutMs = C
         ...(main ? {} : { contextId: (await worldOf(tabId)).contextId }),
       },
       timeoutMs,
+      once,
     );
     if (response.exceptionDetails !== undefined) {
       throw new Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
@@ -469,12 +529,12 @@ async function evaluateExpression(tabId, expression, main = false, timeoutMs = C
     return response.result.value;
   };
   try {
-    return await once();
+    return await run();
   } catch (error) {
     // The context was destroyed by a navigation the cache has not seen yet: make a fresh world and try once more.
     if (main || !/Cannot find context|context with specified id/i.test(message(error))) throw error;
     worlds.delete(tabId);
-    return once();
+    return run();
   }
 }
 /** Runs one of page.js's functions in the tab; `pageRoots` and `findRef` are defined ahead of it. */
@@ -1337,7 +1397,8 @@ async function dispatch(request) {
       const code = required(params.code, "code");
       const main = params.world === "main";
       return act(tabId, agent, [], params, async () => {
-        const value = await evaluateExpression(tabId, `(async () => {\n${code}\n})()`, main, EVAL_TIMEOUT_MS);
+        const script = `(async () => {\n${code}\n})()`;
+        const value = await evaluateExpression(tabId, script, main, EVAL_TIMEOUT_MS, true);
         return { value: value === undefined ? null : value };
       });
     }
