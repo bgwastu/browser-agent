@@ -246,7 +246,8 @@ fn neighbor(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::write(path.join("menu.html"), "<p>Menu</p>").unwrap();
     std::fs::write(
         path.join("content.js"),
-        r#"addEventListener("focusin", () => {
+        r#"addEventListener("focusin", (event) => {
+            if (!event.composedPath()[0].matches("input")) return;
             const host = document.createElement("div");
             const frame = document.createElement("iframe");
             frame.src = chrome.runtime.getURL("menu.html");
@@ -454,7 +455,7 @@ async fn scenario() {
     let t = Test::new().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app=axum::Router::new().fallback(||async{axum::response::Html(r#"<title>Fixture</title><main><h1>Invoices</h1><label>Name<input></label><button onclick="document.querySelector('p').textContent='Saved '+document.querySelector('input').value;console.error('saved')">Save</button><p></p><input type="file" aria-label="Report"><div><x-field></x-field></div><x-title>Totals</x-title><x-button><span>Add</span></x-button></main><script>for(const [tag,html] of [['x-field','<input aria-label="Nickname">'],['x-title','<h2><slot></slot></h2>'],['x-button','<button><slot></slot></button>']])document.querySelector(tag).attachShadow({mode:'open'}).innerHTML=html</script>"#)});
+    let app=axum::Router::new().fallback(||async{axum::response::Html(r#"<title>Fixture</title><main><h1>Invoices</h1><label>Name<input></label><button onclick="document.querySelector('p').textContent='Saved '+document.querySelector('input').value;console.error('saved')">Save</button><p></p><input type="file" aria-label="Report"><div><x-field></x-field></div><x-title>Totals</x-title><x-button><span>Add</span></x-button><iframe hidden srcdoc="" src="chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/decoy"></iframe></main><script>for(const [tag,html] of [['x-field','<input aria-label="Nickname">'],['x-title','<h2><slot></slot></h2>'],['x-button','<button><slot></slot></button>']])document.querySelector(tag).attachShadow({mode:'open'}).innerHTML=html</script>"#)});
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let b = Browser::launch(&t, "Work").await;
     let console = format!("{}/", t.base);
@@ -598,7 +599,8 @@ async fn scenario() {
     .await;
     t.tool("key", json!({"tab_id":id,"key":"End"})).await;
     // Focusing a field makes the neighbor add its frame; the tab must stay controllable.
-    t.tool("click", json!({"tab_id":id,"ref":nickname})).await;
+    let clicked = t.tool("click", json!({"tab_id":id,"ref":nickname})).await;
+    assert!(!clicked.contains("covered_by"), "{clicked}");
     sleep(Duration::from_millis(500)).await;
     t.tool(
         "fill",
@@ -610,6 +612,33 @@ async fn scenario() {
             .await
             .contains("Countess")
     );
+    // A script cut off midway may have run, so it is reported, never run again.
+    let other = t
+        .tool("navigate", json!({"window_id":target,"url":base}))
+        .await;
+    let other = serde_json::from_str::<Value>(&other).unwrap()["opened"]["tab_id"].clone();
+    // Nothing is blocked yet, so the page's own frames stay.
+    let kept = t
+        .tool(
+            "eval",
+            json!({"tab_id":other,"code":"return !!document.querySelector('iframe[src$=decoy]')"}),
+        )
+        .await;
+    assert!(kept.contains("true"), "{kept}");
+    let cut = t
+        .call("eval", json!({"tab_id":other,"code":"document.body.dataset.runs = Number(document.body.dataset.runs || 0) + 1; document.querySelector('input').focus(); await new Promise(r => setTimeout(r, 1000))"}))
+        .await;
+    assert!(
+        cut.to_string().contains("may already have happened"),
+        "{cut}"
+    );
+    let state = t
+        .tool(
+            "eval",
+            json!({"tab_id":other,"code":"return 'runs ' + document.body.dataset.runs"}),
+        )
+        .await;
+    assert!(state.contains("runs 1"), "{state}");
     assert!(
         t.tool(
             "click",
@@ -633,6 +662,19 @@ async fn scenario() {
         json!({"tab_id":id,"ref":file,"files":[{"data":"SGk=","name":"file.txt"}]}),
     )
     .await;
+    let report = t.dir.path().join("report.txt");
+    std::fs::write(&report, "Hi").unwrap();
+    // Paths are off until the user allows them in the extension.
+    b.js("/agent-worker.js", "chrome.storage.local.set({files:true})")
+        .await;
+    assert!(
+        t.tool(
+            "upload",
+            json!({"tab_id":id,"ref":file,"files":[{"path":report}]}),
+        )
+        .await
+        .contains("report.txt")
+    );
     assert!(
         t.tool("eval", json!({"tab_id":id,"code":"return document.title"}))
             .await

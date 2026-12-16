@@ -1,9 +1,10 @@
 import {
   domClick,
+  evictFrames,
   findRef,
   fieldKind,
   focusRef,
-  guardFrames,
+  isFocused,
   locateRef,
   mainScroller,
   pageRoots,
@@ -21,6 +22,8 @@ import { diff } from "./protocol.js";
 const OVERLAY_KEY = "overlay";
 const CDP_VERSION = "1.3";
 const CDP_TIMEOUT_MS = 10_000;
+/** Chrome can leave an attach unanswered while another extension's frame takes the tab over. */
+const ATTACH_TIMEOUT_MS = 4_000;
 const EVAL_TIMEOUT_MS = 30_000;
 const INPUT_TIMEOUT_MS = 4_000;
 const SCREENSHOT_TIMEOUT_MS = 6_000;
@@ -32,6 +35,16 @@ const RECORDING_DETACH_MS = 15 * 60_000;
 const LOG_LIMIT = 500;
 /** A CDP call that got no answer in time; some actions fall back to the DOM on it. */
 class TimeoutError extends Error {}
+/** The debugger dropped under a command that may have run, so it was not sent again. */
+class InterruptedError extends Error {
+  constructor() {
+    super(
+      "Cut off when another extension took over the tab. It may already have happened: check the page before retrying.",
+    );
+  }
+}
+/** Commands that change nothing in the page, so running one twice is harmless. */
+const REPEATABLE = /^(\w+\.enable|Page\.(getFrameTree|createIsolatedWorld|setWebLifecycleState|captureScreenshot)|Emulation\.\w+|Network\.getResponseBody|Input\.setInterceptDrags)$/;
 function message(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -333,20 +346,31 @@ async function startRecording(tabId) {
   await cdp(tabId, "Log.enable").catch(() => undefined);
   await cdp(tabId, "Network.enable", { maxPostDataSize: 20_000 }).catch(() => undefined);
 }
-/** Keeps other extensions' frames out of a tab while the debugger is on it. */
-async function guard(tabId, on) {
+/** Removes other extensions' frames, which keep the debugger out of the tab. */
+async function evict(tabId) {
   const run = chrome.scripting
-    .executeScript({
-      target: { tabId, allFrames: true },
-      func: guardFrames,
-      args: [on],
-      injectImmediately: true,
-    })
+    .executeScript({ target: { tabId, allFrames: true }, func: evictFrames, injectImmediately: true })
     .catch(() => null);
   await Promise.race([run, sleep(3_000)]);
+  await sleep(50);
+}
+/** chrome.debugger.attach, with a limit. A late success is picked up as "already attached". */
+async function connect(tabId) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new TimeoutError(`The browser did not attach within ${ATTACH_TIMEOUT_MS / 1000} s.`)),
+      ATTACH_TIMEOUT_MS,
+    );
+  });
+  try {
+    await Promise.race([chrome.debugger.attach({ tabId }, CDP_VERSION), late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 function forget(tabId) {
-  if (attached.delete(tabId)) void guard(tabId, false);
+  attached.delete(tabId);
   worlds.delete(tabId);
 }
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -396,8 +420,6 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // A new document replaces the page's isolated world. A call that raced the load recovers in run().
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") worlds.delete(tabId);
-  // Nor does the new document have the old one's guard.
-  if (changeInfo.status && attached.has(tabId)) void guard(tabId, true);
 });
 // Detach from idle tabs, so the browser's debugging bar goes away when agents stop.
 setInterval(() => {
@@ -417,15 +439,20 @@ async function attach(tabId) {
     attached.set(tabId, Date.now());
     return;
   }
-  await guard(tabId, true);
-  try {
-    await chrome.debugger.attach({ tabId }, CDP_VERSION);
-  } catch (error) {
-    if (!/already attached/i.test(message(error))) {
-      await guard(tabId, false);
-      throw new Error(`Cannot control this tab: ${message(error)}`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await connect(tabId);
+      break;
+    } catch (error) {
+      // Our own attachment from before a service worker restart: carry on with it.
+      if (/already attached/i.test(message(error))) break;
+      if (attempt === 2 || !/chrome-extension:\/\/ URL of different extension/i.test(message(error)))
+        throw new Error(`Cannot control this tab: ${message(error)}`);
+      // The page is the user's while they have stopped or paused the agent: leave it alone then.
+      ensureActive(tabId);
+      unfocused.add(tabId);
+      await evict(tabId);
     }
-    // Our own attachment from before a service worker restart: carry on with it.
   }
   attached.set(tabId, Date.now());
   // Page events report dialogs.
@@ -449,10 +476,16 @@ function ensureActive(tabId) {
 }
 /**
  * Sends a CDP command. Chrome drops the debugger when another extension's frame
- * arrives, often on focusing a field: take the tab back, guarded, and carry on.
- * `once` marks a command that must not run twice.
+ * arrives, often on focusing a field: take the tab back and carry on. A command
+ * cut off midway is sent again only if it is `repeatable`.
  */
-async function cdp(tabId, method, params = {}, timeoutMs = CDP_TIMEOUT_MS, once = false) {
+async function cdp(
+  tabId,
+  method,
+  params = {},
+  timeoutMs = CDP_TIMEOUT_MS,
+  repeatable = REPEATABLE.test(method) || params.type === "mouseMoved",
+) {
   try {
     return await send(tabId, method, params, timeoutMs);
   } catch (error) {
@@ -468,9 +501,8 @@ async function cdp(tabId, method, params = {}, timeoutMs = CDP_TIMEOUT_MS, once 
       attached.delete(tabId);
       worlds.delete(tabId);
       await attach(tabId);
-      // The page already got the input that brought the frame in.
-      if (during && method.startsWith("Input.")) return {};
-      if (during && once) throw error;
+      // Chrome never ran a command it refused, but it may have run one it dropped.
+      if (during && !repeatable) throw new InterruptedError();
       return await send(tabId, method, params, timeoutMs);
     } finally {
       recovering.delete(tabId);
@@ -508,7 +540,13 @@ async function worldOf(tabId) {
   return entry;
 }
 /** Evaluates an expression in the tab's isolated world (or the page's own, `main`), returning its value. */
-async function evaluateExpression(tabId, expression, main = false, timeoutMs = CDP_TIMEOUT_MS, once = false) {
+async function evaluateExpression(
+  tabId,
+  expression,
+  main = false,
+  timeoutMs = CDP_TIMEOUT_MS,
+  repeatable = false,
+) {
   await attach(tabId);
   const run = async () => {
     const response = await cdp(
@@ -521,7 +559,7 @@ async function evaluateExpression(tabId, expression, main = false, timeoutMs = C
         ...(main ? {} : { contextId: (await worldOf(tabId)).contextId }),
       },
       timeoutMs,
-      once,
+      repeatable,
     );
     if (response.exceptionDetails !== undefined) {
       throw new Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
@@ -545,7 +583,9 @@ async function evaluate(tabId, fn, arg) {
     const mainScroller = ${mainScroller.toString()};
     return (${fn.toString()})(${arg === undefined ? "" : JSON.stringify(arg)});
   })()`;
-  return await evaluateExpression(tabId, expression);
+  // These only read the page (or focus or scroll to a ref again); the others change it.
+  const reads = [fieldKind, focusRef, isFocused, locateRef, pointAt, readValue, shotArea, snapshotPage];
+  return await evaluateExpression(tabId, expression, false, CDP_TIMEOUT_MS, reads.includes(fn));
 }
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -809,13 +849,21 @@ async function pressKey(tabId, combo) {
     );
   }
   if (modifiers === 0 && (await evaluate(tabId, scrollKey, event.key))) return;
-  await cdp(
-    tabId,
-    "Input.dispatchKeyEvent",
-    { type: event.text ? "keyDown" : "rawKeyDown", modifiers, ...event },
-    INPUT_TIMEOUT_MS,
+  const send = (type) => cdp(tabId, "Input.dispatchKeyEvent", { type, modifiers, ...event }, INPUT_TIMEOUT_MS);
+  await releasing(
+    () => send(event.text ? "keyDown" : "rawKeyDown"),
+    () => send("keyUp"),
   );
-  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", modifiers, ...event }, INPUT_TIMEOUT_MS);
+}
+/** Presses then releases, releasing even if the press was cut off, so no key or button stays down. */
+async function releasing(press, release) {
+  try {
+    await press();
+  } catch (error) {
+    if (error instanceof InterruptedError) await release().catch(() => undefined);
+    throw error;
+  }
+  await release();
 }
 function modifierBits(value) {
   let bits = 0;
@@ -837,8 +885,10 @@ function mouse(tabId, type, point, extra = {}) {
 async function clickPoint(tabId, point, button, count, modifiers) {
   await mouse(tabId, "mouseMoved", point, { modifiers });
   for (let clickCount = 1; clickCount <= count; clickCount++) {
-    await mouse(tabId, "mousePressed", point, { button, clickCount, modifiers });
-    await mouse(tabId, "mouseReleased", point, { button, clickCount, modifiers });
+    await releasing(
+      () => mouse(tabId, "mousePressed", point, { button, clickCount, modifiers }),
+      () => mouse(tabId, "mouseReleased", point, { button, clickCount, modifiers }),
+    );
   }
 }
 /** Waiters for Input.dragIntercepted, per tab. */
@@ -874,6 +924,10 @@ async function dragPoints(tabId, from, to, modifiers) {
       }
     }
     await mouse(tabId, "mouseReleased", to, { button: "left", clickCount: 1, modifiers });
+  } catch (error) {
+    if (error instanceof InterruptedError)
+      await mouse(tabId, "mouseReleased", to, { button: "left", clickCount: 1, modifiers }).catch(() => {});
+    throw error;
   } finally {
     dragWaiters.delete(tabId);
     await cdp(tabId, "Input.setInterceptDrags", { enabled: false }).catch(() => undefined);
@@ -883,25 +937,25 @@ async function clickRef(tabId, ref) {
   const spot = await located(tabId, ref);
   let route = "trusted";
   await pointer(tabId, { x: spot.x, y: spot.y }, { click: true });
+  const point = { x: spot.x, y: spot.y };
+  const button = (type) => mouse(tabId, type, point, { button: "left", clickCount: 1 });
   try {
-    const point = { x: spot.x, y: spot.y };
-    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", ...point }, INPUT_TIMEOUT_MS);
-    await cdp(
-      tabId,
-      "Input.dispatchMouseEvent",
-      { type: "mousePressed", ...point, button: "left", clickCount: 1 },
-      INPUT_TIMEOUT_MS,
-    );
-    await cdp(
-      tabId,
-      "Input.dispatchMouseEvent",
-      { type: "mouseReleased", ...point, button: "left", clickCount: 1 },
-      INPUT_TIMEOUT_MS,
-    );
+    try {
+      await mouse(tabId, "mouseMoved", point);
+      await releasing(
+        () => button("mousePressed"),
+        () => button("mouseReleased"),
+      );
+    } catch (error) {
+      if (!(error instanceof TimeoutError)) throw error;
+      route = "dom";
+      if (!(await evaluate(tabId, domClick, ref))) throw staleRef(ref);
+    }
   } catch (error) {
-    if (!(error instanceof TimeoutError)) throw error;
-    route = "dom";
-    if (!(await evaluate(tabId, domClick, ref))) throw staleRef(ref);
+    if (!(error instanceof InterruptedError)) throw error;
+    // A text field that now has focus got the click.
+    const field = await evaluate(tabId, fieldKind, ref);
+    if (field.kind !== "text" || !(await evaluate(tabId, isFocused, ref))) throw error;
   }
   return { route, ...(spot.covered !== null ? { covered_by: spot.covered } : {}) };
 }
@@ -915,14 +969,22 @@ async function typeInto(tabId, ref, text) {
     if (text !== "") await cdp(tabId, "Input.insertText", { text }, INPUT_TIMEOUT_MS);
     else await pressKey(tabId, "Backspace");
   } catch (error) {
-    if (!(error instanceof TimeoutError)) throw error;
-    route = "dom";
+    // Cut off or unanswered: the value read back below says whether it landed.
+    if (!(error instanceof TimeoutError || error instanceof InterruptedError)) throw error;
+    if (error instanceof TimeoutError) route = "dom";
   }
   let after = await evaluate(tabId, readValue, ref);
   if (route === "trusted" && text !== "" && after.value === before.value) route = "dom";
   if (route === "dom") {
-    await evaluate(tabId, setValue, { ref, text, replace: true });
+    let cut;
+    try {
+      await evaluate(tabId, setValue, { ref, text, replace: true });
+    } catch (error) {
+      if (!(error instanceof InterruptedError)) throw error;
+      cut = error;
+    }
     after = await evaluate(tabId, readValue, ref);
+    if (cut && after.value !== text) throw cut;
   }
   return { route, value: after.value.slice(0, 500) };
 }
@@ -1008,10 +1070,12 @@ async function fileContent(file) {
 }
 /** Gives a file input files by their paths on the browser's computer, as if picked in the file dialog. */
 async function setFilePaths(tabId, ref, paths) {
-  const response = await cdp(tabId, "Runtime.evaluate", {
+  // Only looks the element up, so it can run twice.
+  const lookup = {
     expression: `(() => { const findRef = ${findRef.toString()}; const pageRoots = ${pageRoots.toString()}; return findRef(${JSON.stringify(ref)}); })()`,
     contextId: (await worldOf(tabId)).contextId,
-  });
+  };
+  const response = await cdp(tabId, "Runtime.evaluate", lookup, CDP_TIMEOUT_MS, true);
   const objectId = response.result.objectId;
   if (objectId === undefined) throw staleRef(ref);
   await cdp(tabId, "DOM.setFileInputFiles", { files: paths, objectId });
@@ -1398,7 +1462,7 @@ async function dispatch(request) {
       const main = params.world === "main";
       return act(tabId, agent, [], params, async () => {
         const script = `(async () => {\n${code}\n})()`;
-        const value = await evaluateExpression(tabId, script, main, EVAL_TIMEOUT_MS, true);
+        const value = await evaluateExpression(tabId, script, main, EVAL_TIMEOUT_MS);
         return { value: value === undefined ? null : value };
       });
     }

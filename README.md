@@ -50,7 +50,7 @@ Use the v2 server and extension together. Reload the existing unpacked extension
 
 Use refs from a read to fill or click. Reads prefer the visible dialog or main region. Use `scope: "all"` for the whole page. Wait for text, a CSS selector or a URL substring. A failed step stops the batch. Check the tab before retrying because earlier changes persist. Close only your own task tabs. Ownership lasts for the browser session.
 
-Chrome blocks control of a tab that holds another extension's frame, such as a password manager or autofill menu. While an agent is on a tab, Browser Agent removes those frames. If that is not enough, disable the other extension in the agent's profile.
+Chrome blocks control of a tab that holds another extension's frame, such as a password manager or autofill menu. When one blocks an agent's call, Browser Agent removes it. A click or key press cut off this way is reported as possibly done rather than repeated. If an extension keeps getting in the way, disable it in the agent's profile.
 
 Network logs omit query strings, most headers and non-JSON bodies. JSON redaction is best effort. Page content, console output and logs can still contain private data.
 

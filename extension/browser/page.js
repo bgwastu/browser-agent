@@ -5,43 +5,22 @@
  * defines both in the page ahead of every call.
  */
 /**
- * Removes other extensions' frames, now and as they appear, until called with
- * false. Chrome refuses the debugger on a tab holding one (a password manager's
- * menu, say), and detaches it when one arrives.
+ * Removes other extensions' frames. Chrome refuses the debugger on a tab holding
+ * one, such as a password manager's menu, so this runs only once it has refused.
  */
-export function guardFrames(on) {
-  window.__agentFrameGuard?.disconnect();
-  delete window.__agentFrameGuard;
-  if (!on) return;
-  const options = { subtree: true, childList: true, attributes: true, attributeFilter: ["src"] };
+export function evictFrames() {
   const own = chrome.runtime.getURL("");
-  const drop = (element) => {
-    if (!/^(IFRAME|FRAME|EMBED|OBJECT)$/.test(element.tagName)) return;
-    const url = String(element.src || element.data || "");
-    if (url.startsWith("chrome-extension://") && !url.startsWith(own)) element.remove();
-  };
-  const scan = (node) => {
-    if (!(node instanceof Element || node instanceof ShadowRoot)) return;
-    for (const element of [node, ...node.querySelectorAll("*")]) {
-      if (!(element instanceof Element)) continue;
-      drop(element);
+  const roots = [document];
+  for (const root of roots) {
+    for (const element of root.querySelectorAll("*")) {
       // Extensions usually hide their frames in closed shadow roots.
       const shadow = element instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(element) : null;
-      if (shadow) {
-        observer.observe(shadow, options);
-        scan(shadow);
-      }
+      if (shadow) roots.push(shadow);
+      if (!/^(IFRAME|FRAME|EMBED|OBJECT)$/.test(element.tagName)) continue;
+      const url = String(element.src || element.data || "");
+      if (url.startsWith("chrome-extension://") && !url.startsWith(own)) element.remove();
     }
-  };
-  const observer = new MutationObserver((records) => {
-    for (const record of records) {
-      if (record.type === "attributes") drop(record.target);
-      else record.addedNodes.forEach(scan);
-    }
-  });
-  window.__agentFrameGuard = observer;
-  observer.observe(document, options);
-  scan(document.documentElement);
+  }
 }
 /** The document, every open shadow root and every same-origin frame's document in it, the document first. */
 export function pageRoots() {
@@ -563,9 +542,20 @@ export function locateRef(arg) {
   const rect = element.getBoundingClientRect();
   let x = rect.left + rect.width / 2;
   let y = rect.top + rect.height / 2;
-  const hit = element.ownerDocument.elementFromPoint(x, y);
+  let hit = element.ownerDocument.elementFromPoint(x, y);
+  // elementFromPoint stops at a shadow host: look inside for what is really there.
+  const seen = new Set();
+  while (hit?.shadowRoot && !seen.has(hit)) {
+    seen.add(hit);
+    hit = hit.shadowRoot.elementFromPoint(x, y) ?? hit;
+  }
+  /** Whether `node` shows inside `outer`, across shadow roots and slots. */
+  const holds = (outer, node) => {
+    for (; node; node = node.assignedSlot ?? node.parentNode ?? node.host) if (node === outer) return true;
+    return false;
+  };
   const covered =
-    hit === null || hit === element || element.contains(hit) || hit.contains(element)
+    hit === null || holds(element, hit) || holds(hit, element)
       ? null
       : `${hit.tagName.toLowerCase()}${hit.id ? `#${hit.id}` : ""}`;
   // Inside same-origin frames, add each frame's offset to reach the tab's viewport.
@@ -656,6 +646,11 @@ export function focusRef(args) {
     }
   }
   return { found: true, editable: true };
+}
+/** Whether the ref has focus, which is all a click on a text field is for. */
+export function isFocused(ref) {
+  const element = findRef(ref);
+  return element !== null && element.getRootNode().activeElement === element;
 }
 /** The field's current value. */
 export function readValue(ref) {
