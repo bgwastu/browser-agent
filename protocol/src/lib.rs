@@ -56,6 +56,7 @@ pub enum Step {
         scope: Option<String>,
         query: Option<String>,
         interactive: Option<bool>,
+        text: Option<bool>,
         offset: Option<u32>,
         max_chars: Option<u32>,
         wait_for: Option<String>,
@@ -145,7 +146,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "execute",
-            r#"Run 1-12 ordered steps on one tab. Returns the last result. Stops on failure without undoing earlier steps. Start with {"action":"navigate","url":"https://example.org"} to open a tab. Reuse its tab_id or choose a name. Read with query for text or eN refs, scope all for the full page, offset for more. Click by ref or x,y. Fill fields [{ref,value}], key sends key. Wait for text, CSS selector or url_contains. Eval code is an async JS body in the page. Logs: recording start/stop, kind console/network. Screenshot and close must be last. Close only your own tabs."#,
+            r#"Run 1-12 ordered steps on one tab. Returns the last result. Stops on failure without undoing earlier steps. Start with {"action":"navigate","url":"https://example.org"} to open a tab. Reuse its tab_id or choose a name. Read with query for text or eN refs, scope all for the full page, text for the words without refs, offset for more. Click by ref or x,y. Fill fields [{ref,value}], key sends key. Wait for text, CSS selector or url_contains. Eval code is an async JS body in the page. Logs: recording start/stop, kind console/network. Screenshot and close must be last. Close only your own tabs."#,
             execute,
         ),
     ]
@@ -226,9 +227,7 @@ fn check(method: &str, p: &Value) -> Result<(), String> {
         {
             "Use scope main, dialog, all or eN"
         }
-        "read" if !(1000..=60000).contains(&p["max_chars"].as_u64().unwrap_or(5000)) => {
-            "max_chars must be 1000-60000"
-        }
+        "read" if p["max_chars"].as_u64() == Some(0) => "max_chars must be 1 or more",
         "wait"
             if ["text", "selector", "url_contains"]
                 .iter()

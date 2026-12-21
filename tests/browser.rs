@@ -817,8 +817,9 @@ async fn browser_stress() {
             "tab_id":tabs[0],
             "code":"document.body.insertAdjacentHTML('beforeend', '<p>Additional order details</p>'.repeat(250)); return true"
         })).await;
-        assert!(serde_json::from_str::<Value>(&update).unwrap()["changes"].is_object());
-        let page = t.tool("read", json!({"tab_id":tabs[0]})).await;
+        // Code that read the page is not followed by a report on what the page looks like now.
+        assert!(serde_json::from_str::<Value>(&update).unwrap().get("changes").is_none());
+        let page = t.tool("read", json!({"tab_id":tabs[0],"max_chars":5000})).await;
         let first = page.strip_suffix("\nContinue with offset 5000.").unwrap();
         let rest = t.tool("read", json!({"tab_id":tabs[0],"offset":5000})).await;
         let full = t.tool("read", json!({"tab_id":tabs[0],"max_chars":15000})).await;

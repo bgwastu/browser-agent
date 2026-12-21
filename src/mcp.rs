@@ -115,9 +115,6 @@ fn format_result(method: &str, mut v: Value) -> String {
         if let Some(n) = v["nextOffset"].as_u64() {
             out.push_str(&format!("\nContinue with offset {n}."))
         }
-        if v["truncated"] == true {
-            out.push_str("\nTraversal limit reached. Narrow scope.")
-        }
         return out;
     }
     if method == "tabs" {

@@ -1225,11 +1225,12 @@ async function dispatch(request) {
       const options = {
         query: typeof params.query === "string" && params.query !== "" ? params.query : null,
         offset: typeof params.offset === "number" ? params.offset : 0,
-        maxChars:
-          typeof params.max_chars === "number" ? Math.min(Math.max(params.max_chars, 1_000), 60_000) : 5_000,
+        // Whatever is asked for. The agent and its client decide how much to take, not this tool.
+        maxChars: typeof params.max_chars === "number" ? params.max_chars : Number.MAX_SAFE_INTEGER,
         scope: scopeParam(params.scope),
         autoScope: params.scope === undefined && !params.query,
         interactive: params.interactive === true,
+        text: params.text === true,
       };
       await waitForLoad(tabId);
       const waitFor = waitForParam(params);
@@ -1454,7 +1455,9 @@ async function dispatch(request) {
       const tabId = await existingTab(params.tab_id);
       const code = required(params.code, "code");
       const main = params.world === "main";
-      return act(tabId, agent, [], params, async () => {
+      // The page is not reported on afterwards: code that reads it has not changed it, and the
+      // outline of a page that kept loading meanwhile is thousands of characters nobody asked for.
+      return act(tabId, agent, [], { ...params, intermediate: true }, async () => {
         const script = `(async () => {\n${code}\n})()`;
         const value = await evaluateExpression(tabId, script, main, EVAL_TIMEOUT_MS);
         return { value: value === undefined ? null : value };

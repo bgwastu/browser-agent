@@ -144,7 +144,6 @@ export function snapshotPage(options) {
   ]);
   // Read item by item, row by row, even with no control inside.
   const CONTAINERS = new Set(["UL", "OL", "DL", "TABLE", "THEAD", "TBODY", "TFOOT"]);
-  const MAX_LINES = 4000;
   const previous = new Map();
   let next = Math.max(1, options.start, Number(document.documentElement.getAttribute(NEXT)) || 0);
   for (const root of pageRoots()) {
@@ -369,10 +368,10 @@ export function snapshotPage(options) {
     element.querySelector(SPECIAL) === null &&
     Array.from(element.querySelectorAll("*")).every((child) => child.shadowRoot === null);
   const push = (line) => {
-    if (lines.length < MAX_LINES && line.trim() !== "") lines.push(line);
+    if (line.trim() !== "") lines.push(line);
   };
   const visit = (element) => {
-    if (lines.length >= MAX_LINES || SKIP.has(element.tagName.toUpperCase()) || named.has(element)) return;
+    if (SKIP.has(element.tagName.toUpperCase()) || named.has(element)) return;
     // Dropzones and upload buttons hide their file input; list it anyway, so the agent can find it.
     const hiddenFile = !isVisible(element) && element.tagName === "INPUT" && element.type === "file";
     if (!hiddenFile && !isVisible(element)) return;
@@ -441,6 +440,92 @@ export function snapshotPage(options) {
       }
     }
   };
+  /**
+   * The page's words, as a person reads them: each block on a line of its own, headings as `#`,
+   * list items as `- `, table cells joined by ` | `, links as `[words](address)`. It follows
+   * shadow roots, slots and same-origin frames, and hands out no refs.
+   */
+  const readText = (root) => {
+    const BREAK = "\u0001";
+    const links = [];
+    let text = "";
+    const emit = () => {
+      for (const part of text.split(BREAK)) {
+        const words = part.replace(/\s+/g, " ").trim();
+        // A list marker with nothing after it is no line.
+        if (words !== "" && words !== "-") push(words);
+      }
+      text = "";
+    };
+    // A link that runs over several lines is closed at the end of each and opened again.
+    const endLine = () => {
+      if (links.length > 0) {
+        // A link that shows nothing on this line is not written.
+        text = /\[\s*$/.test(text) ? text.replace(/\[\s*$/, "") : `${text}](${links[links.length - 1]})`;
+      }
+      emit();
+      if (links.length > 0) text = "[";
+    };
+    // Where a link goes: on this site just the path, which says as much and is shorter.
+    const where = (link) => {
+      const origin = link.ownerDocument.location?.origin;
+      return origin !== undefined && link.origin === origin ? `${link.pathname}${link.search}${link.hash}` : link.href;
+    };
+    const walk = (node, preformatted) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const value = node.textContent ?? "";
+        text += preformatted ? value.replace(/\r?\n/g, BREAK) : value;
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName.toUpperCase();
+      if (SKIP.has(tag) || tag === "IMG" || !isVisible(node)) return;
+      if (tag === "BR") {
+        text += BREAK;
+        return;
+      }
+      if (tag === "IFRAME" || tag === "FRAME") {
+        let inner = null;
+        try {
+          inner = node.contentDocument;
+        } catch {
+          // Another site's frame.
+        }
+        if (inner?.body) walk(inner.body, false);
+        return;
+      }
+      const style = (node.ownerDocument.defaultView ?? window).getComputedStyle(node);
+      const cell = style.display === "table-cell";
+      const flows = style.display.startsWith("inline") || style.display === "contents" || cell;
+      const level = /^H([1-6])$/.test(tag) ? Number(tag[1]) : 0;
+      const item = tag === "LI";
+      const breaks = !flows || level > 0 || item;
+      if (breaks) endLine();
+      else if (cell && text.replace(/[\s[]/g, "") !== "") text += " | ";
+      if (level > 0) text += `${"#".repeat(level)} `;
+      if (item) text += "- ";
+      const href = tag === "A" && /^https?:/i.test(node.href ?? "") ? where(node) : null;
+      if (href !== null) {
+        links.push(href);
+        text += "[";
+      }
+      const assigned = tag === "SLOT" ? node.assignedNodes({ flatten: true }) : [];
+      const children =
+        assigned.length > 0
+          ? assigned
+          : Array.from(node.shadowRoot !== null ? node.shadowRoot.childNodes : node.childNodes);
+      const keep = preformatted || style.whiteSpace.startsWith("pre");
+      for (const child of children) walk(child, keep);
+      if (href !== null) {
+        // What sits in a link: nothing, so the bracket goes; something, so the address follows.
+        text = /\[\s*$/.test(text) ? text.replace(/\[\s*$/, "") : `${text}](${href})`;
+        links.pop();
+      }
+      if (breaks) endLine();
+    };
+    walk(root, false);
+    endLine();
+  };
   let scopeRoot = document.body;
   let automatic;
   if (options.autoScope) {
@@ -465,9 +550,10 @@ export function snapshotPage(options) {
   } else if (options.scope !== null) {
     scopeRoot = findRef(options.scope);
   }
-  if (scopeRoot !== null) visit(scopeRoot);
-  // Refs of elements that are gone, hidden or changed (within what was read) expire.
-  for (const [ref, element] of scopeRoot === null ? [] : previous) {
+  if (scopeRoot !== null) (options.text ? readText(scopeRoot) : visit(scopeRoot));
+  // Refs of elements that are gone, hidden or changed (within what was read) expire. Reading the
+  // words hands out no refs, so it must not expire any.
+  for (const [ref, element] of scopeRoot === null || options.text ? [] : previous) {
     if (seen.has(ref) || element.getAttribute(ATTRIBUTE) !== ref) continue;
     if ((automatic || options.scope !== null) && scopeRoot !== null && !scopeRoot.contains(element)) continue;
     element.removeAttribute(ATTRIBUTE);
@@ -504,7 +590,7 @@ export function snapshotPage(options) {
     if (body.length === 0)
       body = [`(No element has ref ${refQuery} now: it is gone or changed. Read again without query.)`];
   } else {
-    if (options.interactive) body = body.filter((line) => line.startsWith("[e") || line.startsWith("#"));
+    if (options.interactive && !options.text) body = body.filter((line) => line.startsWith("[e") || line.startsWith("#"));
     if (query !== null && query !== "") {
       body = body.filter((line) => line.toLowerCase().includes(query));
       if (body.length === 0)
@@ -528,7 +614,6 @@ export function snapshotPage(options) {
     next,
     empty,
     scopeMissing: scopeRoot === null,
-    truncated: lines.length >= MAX_LINES,
     ...(options.lines ? { lines } : {}),
   };
 }
