@@ -21,6 +21,10 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: make test-js
       - name: Render extension icons
         run: |
           sudo apt-get update -qq
@@ -40,7 +44,7 @@ jobs:
         uses: browser-actions/setup-chrome@v2
         with:
           chrome-version: stable
-      - run: cargo test --locked --test browser -- --ignored --nocapture
+      - run: cargo test --locked --test browser -- --ignored --nocapture --test-threads=1
         env:
           CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
       - run: cd extension/dist && zip -qr ../../browser-agent-extension.zip .

@@ -59,11 +59,13 @@
           <button id="manual">Pair with a code</button>
           <button id="remote-config" hidden>Connect agent</button>
         </div>
+        <p>Use a different X-Agent-Id for each client. Clients with the same label share tab names and ownership.</p>
         <section id="devices"></section>
         <div class="line">
           <h2>Activity</h2>
-          <span id="stream"></span><button id="pause">Pause feed</button>
+          <span id="stream"></span><button id="pause" aria-pressed="false" aria-describedby="feed-help">Pause feed</button>
         </div>
+        <p id="feed-help">Pausing the feed only freezes this list. Use Pause all in the extension to stop browser work.</p>
         <div id="events"></div>
       </section>
     </main>

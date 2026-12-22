@@ -1,7 +1,7 @@
 // The on-page sign that an agent is using a tab: a glowing frame, a pill with a Stop button, and a cursor
 // that moves to where the agent clicks. Runs as a content script (chrome.scripting, so its Stop button can
 // message the extension), as one self-contained function, inside a closed shadow root: the page cannot
-// see into it, and it takes no pointer events while an action runs, so it never gets in the agent's way.
+// see into it, and only Stop receives pointer events during an action.
 export function overlay(command) {
   const TAG = "browser-agent-overlay";
   const ACCENT = "#8b6cff";
@@ -44,6 +44,7 @@ export function overlay(command) {
         opacity: 0; transform: translate(-50%, 10px); transition: opacity .25s, transform .25s; pointer-events: none; }
       .on .pill, .stopped .pill { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
       .busy .pill { pointer-events: none; }
+      .busy .pill button { pointer-events: auto; }
       .text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: ${ACCENT}; animation: blink 1.1s ease-in-out infinite; }
       .stopped .dot { background: #f5a524; animation: none; }
@@ -81,6 +82,7 @@ export function overlay(command) {
     };
     ui.button.addEventListener("click", (event) => {
       event.stopPropagation();
+      if (!event.isTrusted) return;
       ui.stopped = !ui.stopped;
       ui.pending = ui.stopped;
       if (ui.stopped) host.dataset.stopped = "1";
@@ -102,11 +104,9 @@ export function overlay(command) {
     return ui;
   };
   let ui = scope.__browserAgentOverlay;
-  let fresh = false;
   if (ui === undefined || ui.host.ownerDocument !== document) {
     ui = build();
     scope.__browserAgentOverlay = ui;
-    fresh = true;
   } else if (!ui.host.isConnected) {
     // The page replaced <html>'s children: put it back.
     document.documentElement.append(ui.host);
@@ -176,6 +176,15 @@ export function overlay(command) {
         break;
       }
       case "cursor": {
+        // The agent must never press its own Stop control.
+        const box = current.button.getBoundingClientRect();
+        if (
+          command.x >= box.left &&
+          command.x <= box.right &&
+          command.y >= box.top &&
+          command.y <= box.bottom
+        )
+          return { blocked: true };
         if (current.stopped) break;
         const moving = glide(command.x, command.y, command.ms, command.grab === true);
         if (command.wait === false) break;

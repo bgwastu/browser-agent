@@ -26,7 +26,7 @@ if (!valid(approval, device)) {
   $("title").textContent = verb + " this browser?";
   $("origin").textContent = origin;
   $("help").textContent =
-    "Agents on this server can read and change signed-in pages in this profile. Continue only if you trust this server.";
+    "Agents can read and change signed-in pages, run scripts and upload local files by path. Browser Agent accepts page dialogs automatically. Only approve servers you trust.";
   $("label").hidden = !pairing;
   $("name").disabled = !pairing;
   $("name").value =

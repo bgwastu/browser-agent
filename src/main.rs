@@ -38,6 +38,7 @@ struct App {
     admin: String,
     mcp: String,
     path: PathBuf,
+    writer: Mutex<()>,
     boot: String,
     started: Instant,
     devices: Mutex<HashMap<String, Device>>,
@@ -88,14 +89,15 @@ impl App {
             .is_some_and(|t| *t > Instant::now())
     }
     fn update(&self, change: impl FnOnce(&mut HashMap<String, Device>)) -> Result<(), Code> {
-        let mut devices = self.devices.lock().unwrap();
-        let mut next = devices.clone();
+        // Serialize writers but allow status and dispatch during disk I/O.
+        let _writer = self.writer.lock().unwrap();
+        let mut next = self.devices.lock().unwrap().clone();
         change(&mut next);
         let tmp = self.path.with_extension("tmp");
         fs::write(&tmp, serde_json::to_vec(&next).unwrap())
             .and_then(|_| fs::rename(tmp, &self.path))
             .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
-        *devices = next;
+        *self.devices.lock().unwrap() = next;
         Ok(())
     }
 }
@@ -197,9 +199,15 @@ async fn pair(State(a): State<Shared>, Json(v): Json<Value>) -> Reply {
             .collect(),
         digest: hash(&credential),
     };
-    a.update(|d| {
-        d.insert(id.clone(), device);
-    })?;
+    let registry = a.clone();
+    let device_id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        registry.update(|d| {
+            d.insert(device_id, device);
+        })
+    })
+    .await
+    .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
     a.event(json!({"device":id,"state":"paired"}));
     Ok(Json(json!({"id":id,"credential":credential})))
 }
@@ -231,9 +239,15 @@ async fn revoke(State(a): State<Shared>, Json(v): Json<Value>) -> Reply {
     if !a.devices.lock().unwrap().contains_key(id) {
         return Err(Code::NOT_FOUND);
     }
-    a.update(|d| {
-        d.remove(id);
-    })?;
+    let registry = a.clone();
+    let device_id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        registry.update(|d| {
+            d.remove(&device_id);
+        })
+    })
+    .await
+    .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
     a.event(json!({"device":id,"state":"revoked"}));
     Ok(Json(json!({"ok":true})))
 }
@@ -334,7 +348,9 @@ fn routes(a: Shared) -> Router {
         .route(
             "/ext",
             get(|State(a): State<Shared>, ws: WebSocketUpgrade| async move {
-                ws.max_message_size(8 * 1024 * 1024)
+                // Use the same serialized byte limit as the extension.
+                ws.max_message_size(protocol::reply_limit())
+                    .max_frame_size(protocol::reply_limit())
                     .on_upgrade(move |ws| a.socket(ws))
             }),
         )
@@ -403,6 +419,7 @@ async fn main() {
         admin,
         mcp,
         path,
+        writer: Mutex::new(()),
         devices: Mutex::new(devices),
         boot: key()[..12].into(),
         started: Instant::now(),

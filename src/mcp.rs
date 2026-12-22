@@ -83,7 +83,11 @@ impl ServerHandler for Browser {
                     .collect::<Vec<_>>();
                 Ok(json!({"devices":list}))
             }
-            Ok(()) => self.0.run(method.to_owned(), params, agent).await,
+            Ok(()) => tokio::select! {
+                biased;
+                () = ctx.ct.cancelled() => Err("Cancelled. Check the tab before retrying.".into()),
+                reply = self.0.run(method.to_owned(), params, agent) => reply,
+            },
             Err(e) => Err(e),
         };
         let reply = match result {
@@ -95,6 +99,9 @@ impl ServerHandler for Browser {
                 )];
                 if let Some(id) = v["tab_id"].as_i64() {
                     blocks.push(ContentBlock::text(format!("tab {id}")))
+                }
+                if let Some(opened) = v.get("opened_tabs") {
+                    blocks.push(ContentBlock::text(format!("Opened: {opened}")));
                 }
                 CallToolResult::success(blocks)
             }
@@ -141,6 +148,11 @@ fn format_result(method: &str, mut v: Value) -> String {
                 tab["title"].as_str().unwrap_or_default(),
                 tab["url"].as_str().unwrap_or_default()
             ));
+            match tab["owned"].as_bool() {
+                Some(true) => out.push_str(" [owned by this agent]"),
+                Some(false) => out.push_str(" [user tab]"),
+                None => {}
+            }
             if let Some(name) = tab.get("name") {
                 out.push_str(&format!(" [name: {name}]"));
             }

@@ -118,19 +118,34 @@ pub enum Step {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn catalog() -> Vec<(&'static str, &'static str, Value)> {
     let mut execute = json!(schemars::schema_for!(Execute));
-    // Publish common fields once. The tagged enum still validates each action strictly.
-    let variants = execute["$defs"]["Step"]["oneOf"].take();
-    let mut fields = serde_json::Map::new();
-    let mut actions = Vec::new();
-    for variant in variants.as_array().expect("tagged step schema") {
-        let props = variant["properties"].as_object().unwrap();
-        actions.push(props["action"]["const"].clone());
-        for (key, field) in props {
-            fields.insert(key.clone(), field.clone());
+    // Keep the tagged variants so clients see the required fields for each action.
+    for variant in execute["$defs"]["Step"]["oneOf"].as_array_mut().unwrap() {
+        let props = &mut variant["properties"];
+        match props["action"]["const"].as_str().unwrap() {
+            "read" => props["max_chars"]["minimum"] = json!(1),
+            "fill" => props["fields"]["minItems"] = json!(1),
+            "upload" => props["files"]["minItems"] = json!(1),
+            "screenshot" => {
+                props["quality"]["minimum"] = json!(1);
+                props["quality"]["maximum"] = json!(100);
+                props["max_edge"]["minimum"] = json!(128);
+                props["max_edge"]["maximum"] = json!(4096);
+            }
+            "wait" => {
+                props["timeout_ms"]["minimum"] = json!(1);
+                props["timeout_ms"]["maximum"] = json!(20000);
+                variant["oneOf"] = json!([{"required":["text"]},{"required":["selector"]},{"required":["url_contains"]}])
+            }
+            "click" => {
+                props["count"]["minimum"] = json!(1);
+                props["count"]["maximum"] = json!(3);
+                variant["oneOf"] = json!([{"required":["ref"],"not":{"anyOf":[{"required":["x"]},{"required":["y"]}]}},{"required":["x","y"],"not":{"required":["ref"]}}])
+            }
+            _ => {}
         }
     }
-    fields.insert("action".into(), json!({"type":"string","enum":actions}));
-    execute["$defs"]["Step"] = json!({"type":"object","required":["action"],"additionalProperties":false,"properties":fields});
+    execute["$defs"]["File"]["oneOf"] =
+        json!([{"required":["path"]},{"required":["url"]},{"required":["data"]}]);
     execute["properties"]["steps"]["minItems"] = json!(1);
     execute["properties"]["steps"]["maxItems"] = json!(12);
     vec![
@@ -146,7 +161,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "execute",
-            r#"Run 1-12 ordered steps on one tab. Returns the last result. Stops on failure without undoing earlier steps. Start with {"action":"navigate","url":"https://example.org"} to open a tab. Reuse its tab_id or choose a name. Read with query for text or eN refs, scope all for the full page, text for the words without refs, offset for more. Click by ref or x,y. Fill fields [{ref,value}], key sends key. Wait for text, CSS selector or url_contains. Eval code is an async JS body in the page. Logs: recording start/stop, kind console/network. Screenshot and close must be last. Close only your own tabs."#,
+            r#"Run 1-12 ordered steps on one tab. Returns the last result. Stops on failure without undoing earlier steps. Start with {"action":"navigate","url":"https://example.org"} to open a tab. Reuse its tab_id or choose a name. Repeat large reads with the returned continuation offset. Use query for text or eN refs, scope all beyond the main region, text true for words without refs, max_chars with offset to page it. Offset counts UTF-16 units. Click by ref or x,y. Fill fields [{ref,value}], key sends key. Wait for text, CSS selector or url_contains. Eval code is an async JS body in the page. Logs: recording start/stop, kind console/network. Screenshot and close must be last. Close only your own tabs."#,
             execute,
         ),
     ]
@@ -216,7 +231,39 @@ fn check(method: &str, p: &Value) -> Result<(), String> {
     {
         return Err("Empty step argument".into());
     }
+    if method == "upload" {
+        let files = p["files"].as_array().unwrap();
+        if files.iter().any(|f| {
+            f.as_object()
+                .unwrap()
+                .values()
+                .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+        }) {
+            return Err("Omit empty file arguments".into());
+        }
+        if files.iter().any(|f| f.get("path").is_some())
+            && files.iter().any(|f| f.get("path").is_none())
+        {
+            return Err("Cannot mix local paths with data or URL uploads".into());
+        }
+        if files
+            .iter()
+            .filter_map(|f| f["url"].as_str())
+            .any(|url| !url.starts_with("http://") && !url.starts_with("https://"))
+        {
+            return Err("Use HTTP(S) upload URLs".into());
+        }
+    }
     let err = match method {
+        "fill"
+            if p["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["ref"].as_str().unwrap().trim().is_empty()) =>
+        {
+            "Empty field reference"
+        }
         "read"
             if p["scope"].as_str().is_some_and(|s| {
                 !matches!(s, "all" | "main" | "dialog")
@@ -227,7 +274,7 @@ fn check(method: &str, p: &Value) -> Result<(), String> {
         {
             "Use scope main, dialog, all or eN"
         }
-        "read" if p["max_chars"].as_u64() == Some(0) => "max_chars must be 1 or more",
+        "read" if p["max_chars"].as_u64() == Some(0) => "max_chars must be at least 1",
         "wait"
             if ["text", "selector", "url_contains"]
                 .iter()
@@ -324,9 +371,40 @@ pub fn diff(before: Option<Vec<String>>, after: Vec<String>, navigated: bool) ->
     json!({"added":added,"removed":removed,"truncated":truncated}).to_string()
 }
 
+/// Maximum serialized browser reply including all envelope and metadata fields.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn reply_limit() -> usize {
+    32 * 1024 * 1024
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validate_whole_batch_before_dispatch() {
+        for step in [
+            json!({"action":"upload","ref":"e1","files":[{"path":"a"},{"data":"b"}]}),
+            json!({"action":"upload","ref":"e1","files":[{"url":" "}]}),
+            json!({"action":"fill","fields":[{"ref":" ","value":""}]}),
+        ] {
+            assert!(
+                validate(
+                    "execute",
+                    &json!({"tab_id":1,"steps":[{"action":"key","key":"Enter"},step]})
+                )
+                .unwrap_err()
+                .starts_with("Step 2:")
+            );
+        }
+        let schema = catalog().pop().unwrap().2;
+        let variants = schema["$defs"]["Step"]["oneOf"].as_array().unwrap();
+        assert!(
+            variants
+                .iter()
+                .any(|v| v["properties"]["action"]["const"] == "navigate"
+                    && v["required"].as_array().unwrap().contains(&json!("url")))
+        );
+    }
     #[test]
     fn invalid_targets() {
         for step in [
@@ -354,6 +432,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn read_length_is_the_callers_choice() {
+        let read = |step: Value| validate("execute", &json!({"tab_id":1,"steps":[step]}));
+        assert!(read(json!({"action":"read"})).is_ok());
+        for max in [1, 999, 60_001, 4_000_000] {
+            assert!(
+                read(json!({"action":"read","max_chars":max})).is_ok(),
+                "{max}"
+            );
+        }
+        assert!(read(json!({"action":"read","max_chars":0})).is_err());
     }
     #[test]
     fn duplicate_lines() {

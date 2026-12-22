@@ -3,11 +3,11 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${BROWSER_AGENT_PORT:-3000}:3000"
     environment:
       ADMIN_KEY: ${ADMIN_KEY:?Set ADMIN_KEY}
       MCP_KEY: ${MCP_KEY:?Set MCP_KEY}
-      ORIGIN: ${ORIGIN:-http://127.0.0.1:3000}
+      ORIGIN: ${ORIGIN:-http://127.0.0.1:${BROWSER_AGENT_PORT:-3000}}
     volumes:
       - devices:/data
 volumes:

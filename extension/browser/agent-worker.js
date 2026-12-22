@@ -1,9 +1,12 @@
+import { TabQueue } from "./driver/queue.js";
 import { browserName, serverUrl } from "./pairing.js";
-import init, { check_request } from "./protocol.js";
+import { encodeReply } from "./driver/reply.js";
+import init, { check_request, reply_limit } from "./protocol.js";
 import { execute, queueKey } from "./driver.js";
 
 const ready = init({ module_or_path: chrome.runtime.getURL("protocol_bg.wasm") });
-const queues = new Map();
+const queues = new TabQueue();
+const calls = new Set();
 const revoked = "Access revoked. Pair again";
 let socket,
   retry,
@@ -30,32 +33,40 @@ async function heartbeat(ws) {
   );
 }
 async function queue(ws, msg, active) {
-  active.add(msg.id);
-  const current = () => ws === socket && ws.readyState === 1 && active.has(msg.id);
-  let tab, release, lock;
+  const controller = new AbortController();
+  const budget = msg.timeout_ms ?? 90_000;
+  const deadline = performance.now() + budget;
+  const timeout = setTimeout(() => controller.abort(), budget);
+  calls.add(controller);
+  active.set(msg.id, controller);
+  const current = () => ws === socket && ws.readyState === 1 && active.get(msg.id) === controller;
+  const live = () => current() && !controller.signal.aborted && performance.now() < deadline;
+  live.signal = controller.signal;
+  live.abort = () => controller.abort();
   try {
     await ready;
     check_request(msg.method, JSON.stringify(msg.params));
-    tab = await queueKey(msg);
-    const previous = queues.get(tab);
-    lock = new Promise((resolve) => {
-      release = resolve;
+    await queues.run(await queueKey(msg), live.signal, async () => {
+      const settings = await chrome.storage.local.get(["device", "paused"]);
+      if (!live()) throw Error("Expired in browser queue before execution");
+      const result = await execute(msg, settings, live);
+      const data = encodeReply(msg.id, result, msg.params.steps?.at(-1)?.offset ?? 0, reply_limit());
+      if (current()) ws.send(data);
     });
-    queues.set(tab, lock);
-    await previous;
-    if (!current()) return;
-    const settings = await chrome.storage.local.get(["device", "paused"]);
-    if (!current()) return;
-    const result = await execute(msg, settings, current);
-    const data = JSON.stringify({ id: msg.id, result });
-    if (new TextEncoder().encode(data).length > 7500000) throw Error("Result too large. Narrow the request.");
-    if (current()) ws.send(data);
   } catch (e) {
-    if (current()) ws.send(JSON.stringify({ id: msg.id, error: String(e).slice(0, 1000) }));
+    if (current())
+      ws.send(
+        JSON.stringify({
+          id: msg.id,
+          error: String(e)
+            .slice(0, 1000)
+            .replace(/[\ud800-\udfff]/gu, "\ufffd"),
+        }),
+      );
   } finally {
+    clearTimeout(timeout);
     active.delete(msg.id);
-    release?.();
-    if (queues.get(tab) === lock) queues.delete(tab);
+    calls.delete(controller);
   }
 }
 function again(gen, message) {
@@ -89,7 +100,7 @@ async function connect() {
     const { ticket } = await res.json();
     if (gen !== generation) return;
     const ws = (socket = new WebSocket(device.origin.replace(/^http/, "ws") + "/ext"));
-    const active = new Set();
+    const active = new Map();
     const deadline = setTimeout(() => ws.close(), 12000);
     ws.onopen = async () => {
       const browser = browserName();
@@ -110,11 +121,14 @@ async function connect() {
         clearTimeout(deadline);
         delay = 1000;
         void heartbeat(ws);
-      } else if (msg.cancel) active.delete(msg.cancel);
-      else if (msg.id && msg.params) queue(ws, msg, active);
+      } else if (msg.cancel) {
+        active.get(msg.cancel)?.abort();
+        active.delete(msg.cancel);
+      } else if (msg.id && msg.params) queue(ws, msg, active);
     };
     ws.onclose = () => {
       clearTimeout(deadline);
+      for (const call of active.values()) call.abort();
       active.clear();
       if (ws !== socket) return;
       socket = null;
@@ -138,6 +152,7 @@ function reconnect() {
 }
 chrome.storage.onChanged.addListener((c, area) => {
   if (area !== "local") return;
+  if (c.device || c.paused?.newValue) for (const call of calls) call.abort();
   if (c.device) reconnect();
   else if (c.paused && socket) void heartbeat(socket);
 });

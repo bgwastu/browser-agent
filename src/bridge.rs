@@ -8,7 +8,10 @@ pub struct Connection {
     pub info: Value,
     pub pending: usize,
 }
+const CALL_LIMIT: Duration = Duration::from_secs(90);
 pub struct Work {
+    admitted: Instant,
+    dispatched: oneshot::Sender<()>,
     pub method: String,
     pub params: Value,
     pub agent: String,
@@ -39,6 +42,8 @@ impl App {
     }
 
     pub async fn run(&self, method: String, params: Value, agent: String) -> Result<Value, String> {
+        let admitted = Instant::now();
+        let (dispatched, mut sent) = oneshot::channel();
         let (tx, rx) = oneshot::channel();
         {
             let devices = self.devices.lock().unwrap();
@@ -62,6 +67,8 @@ impl App {
             let conn = connections.get(id).ok_or("Device offline")?;
             conn.tx
                 .try_send(Work {
+                    admitted,
+                    dispatched,
                     method,
                     params,
                     agent,
@@ -69,8 +76,20 @@ impl App {
                 })
                 .map_err(|_| "Browser queue full or disconnected")?;
         }
-        rx.await
-            .map_err(|_| "Browser disconnected. Check the outcome before retrying.")?
+        match tokio::time::timeout_at((admitted + CALL_LIMIT).into(), rx).await {
+            Ok(result) => {
+                result.map_err(|_| "Browser disconnected. Check the outcome before retrying.")?
+            }
+            Err(_) => {
+                // Close first so a concurrent dequeue cannot send after we report a queue timeout.
+                sent.close();
+                if sent.try_recv().is_ok() {
+                    Err("Browser timed out. Check the outcome before retrying.".into())
+                } else {
+                    Err("Timed out in the queue. No browser action was dispatched.".into())
+                }
+            }
+        }
     }
 
     pub async fn socket(self: Arc<Self>, mut ws: WebSocket) {
@@ -153,11 +172,11 @@ impl App {
                             break;
                         }
                         let expired = pending.iter()
-                            .filter(|(_, p)| p.reply.is_closed() || p.start.elapsed().as_secs() >= 90)
+                            .filter(|(_, p)| p.reply.is_closed() || p.start.elapsed() >= CALL_LIMIT)
                             .map(|(key, _)| key.clone()).collect::<Vec<_>>();
                         for key in expired {
                             let p = pending.remove(&key).unwrap();
-                            let state = if p.reply.is_closed() { "cancelled" } else { "timeout" };
+                            let state = if p.start.elapsed() >= CALL_LIMIT { "timeout" } else { "cancelled" };
                             finish(&self, p, state, Err("Outcome uncertain. Check the tab before retrying.".into()));
                             if !send(&mut ws, json!({"cancel":key})).await { break 'session }
                         }
@@ -165,10 +184,16 @@ impl App {
                     Some(work) = rx.recv(), if pending.len() < 16 => {
                         if work.reply.is_closed() { continue }
                         if !self.devices.lock().unwrap().contains_key(&id) { break }
+                        let queued = work.admitted.elapsed();
+                        if queued >= CALL_LIMIT {
+                            let _ = work.reply.send(Err("Timed out in the queue. No browser action was dispatched.".into()));
+                            continue
+                        }
+                        if work.dispatched.send(()).is_err() { continue }
                         let key = self.seq.fetch_add(1, Ordering::Relaxed).to_string();
                         let alias = hash(&format!("{}{}", self.boot, work.agent));
                         let mut meta = json!({
-                            "device":id, "call":key, "tool":work.method,
+                            "device":id, "call":key, "queue_ms":queued.as_millis(), "tool":work.method,
                             "state":"started", "agent":&alias[..8]
                         });
                         for field in ["tab_id", "window_id"] {
@@ -181,15 +206,25 @@ impl App {
                             meta["tool"] = json!(actions.join(" → "));
                         }
                         self.event(meta.clone());
-                        pending.insert(key.clone(), Pending { meta, action, start:Instant::now(), reply:work.reply });
-                        let request = json!({"id":key,"method":work.method,"params":work.params,"agent":work.agent});
+                        pending.insert(key.clone(), Pending { meta, action, start:work.admitted, reply:work.reply });
+                        let request = json!({"id":key,"timeout_ms":(CALL_LIMIT-queued).as_millis(),"method":work.method,"params":work.params,"agent":work.agent});
                         if !send(&mut ws, request).await { break }
                     }
                     frame = ws.recv() => {
                         let Some(Ok(frame)) = frame else { break };
                         if matches!(frame, Message::Close(_)) { break }
                         let Message::Text(text) = frame else { continue };
-                        let Ok(mut value) = serde_json::from_str::<Value>(&text) else { break };
+                        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+                            // Ignore an unreadable payload without interrupting independent tabs.
+                            // Serde can often skip the invalid result while recovering its call ID.
+                            #[derive(Deserialize)]
+                            struct Envelope { id: String }
+                            if let Ok(envelope) = serde_json::from_str::<Envelope>(&text)
+                                && let Some(p) = pending.remove(&envelope.id) {
+                                finish(&self, p, "failed", Err("Malformed browser reply. Check the tab before retrying.".into()));
+                            }
+                            continue
+                        };
                         last = Instant::now();
                         if let Some(c) = self.live.lock().unwrap().get_mut(&id) {
                             c.seen = last;
@@ -254,7 +289,10 @@ async fn send(ws: &mut WebSocket, v: Value) -> bool {
 }
 fn finish(app: &App, mut p: Pending, state: &str, result: Result<Value, String>) {
     p.meta["state"] = json!(state);
-    p.meta["ms"] = json!(p.start.elapsed().as_millis());
+    let total = p.start.elapsed().as_millis();
+    p.meta["ms"] = json!(total);
+    p.meta["browser_ms"] =
+        json!(total.saturating_sub(p.meta["queue_ms"].as_u64().unwrap_or_default() as u128));
     app.event(p.meta);
     let _ = p.reply.send(result);
 }

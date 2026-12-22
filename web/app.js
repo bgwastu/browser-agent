@@ -145,6 +145,7 @@ function deviceCard(d) {
   here.hidden = true;
   card.dataset.device = d.id;
   row.append(title, here, status);
+  if (d.info) row.append(el("small", d.pending + " in flight · " + d.queued + " queued"));
   const details = el("details", "");
   details.open = !!document.getElementById(d.id)?.open;
   details.id = d.id;
@@ -200,6 +201,23 @@ function draw() {
     const result = el("span", e.state === "ok" ? e.ms + " ms" : e.tool ? e.state : "");
     result.className = "result" + (["failed", "timeout", "interrupted"].includes(e.state) ? " bad" : "");
     row.append(time, name, device, result);
+    if (e.tool) {
+      const detail = el(
+        "small",
+        [
+          e.agent && "Agent " + e.agent,
+          e.tab_id && "Tab " + e.tab_id,
+          e.window_id && "Window " + e.window_id,
+          e.queue_ms != null && "Server queue " + e.queue_ms + " ms",
+          e.browser_ms != null && "Browser round trip " + e.browser_ms + " ms",
+          e.bytes != null && e.bytes.toLocaleString() + " bytes",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
+      detail.className = "call-detail";
+      row.append(detail);
+    }
     if (e.tool)
       row.title = [
         e.agent && "Agent " + e.agent,
@@ -216,6 +234,7 @@ function draw() {
 }
 $("pause").onclick = () => {
   paused = !paused;
+  $("pause").setAttribute("aria-pressed", String(paused));
   text("pause", paused ? "Resume feed" : "Pause feed");
   draw();
 };

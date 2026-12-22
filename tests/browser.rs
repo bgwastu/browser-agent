@@ -285,6 +285,7 @@ impl Browser {
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--use-mock-keychain",
+                "--password-store=basic",
                 "--remote-debugging-port=0",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -817,14 +818,34 @@ async fn browser_stress() {
             "tab_id":tabs[0],
             "code":"document.body.insertAdjacentHTML('beforeend', '<p>Additional order details</p>'.repeat(250)); return true"
         })).await;
-        // Code that read the page is not followed by a report on what the page looks like now.
         assert!(serde_json::from_str::<Value>(&update).unwrap().get("changes").is_none());
+        // Pages under the transport budget round-trip with or without a smaller window.
         let page = t.tool("read", json!({"tab_id":tabs[0],"max_chars":5000})).await;
         let first = page.strip_suffix("\nContinue with offset 5000.").unwrap();
         let rest = t.tool("read", json!({"tab_id":tabs[0],"offset":5000})).await;
-        let full = t.tool("read", json!({"tab_id":tabs[0],"max_chars":15000})).await;
+        let full = t.tool("read", json!({"tab_id":tabs[0]})).await;
+        assert!(full.len() > 5000 && !full.contains("Continue with offset"), "{full}");
         assert_eq!(format!("{first}{rest}"), full);
         t.tool("eval", json!({"tab_id":tabs[0],"code":"document.querySelectorAll('p').forEach(p => p.remove())"})).await;
+        let tab = tabs[0];
+        for (label, code) in [
+            ("50k rows", "document.body.innerHTML='<ul>'+ '<li>Sample row</li>'.repeat(50000) +'</ul>'"),
+            ("3M CJK", "document.body.textContent='界'.repeat(3000000)+'😀'"),
+        ] {
+            t.tool("execute", json!({"tab_id":tab,"steps":[{"action":"eval","code":code},{"action":"wait","selector":"body"}]})).await;
+            let began = std::time::Instant::now();
+            let whole = t.tool("read",json!({"tab_id":tab})).await;
+            eprintln!("{label} read in {:?}, {} UTF-8 bytes", began.elapsed(), whole.len());
+            if label == "50k rows" {
+                assert_eq!(whole.matches("Sample row").count(), 50000);
+            } else {
+                assert_eq!(whole.matches('界').count(), 3000000);
+                let offset = whole.split_once('😀').unwrap().0.encode_utf16().count();
+                let last = t.tool("read",json!({"tab_id":tab,"offset":offset,"max_chars":1})).await;
+                assert_eq!(last, "😀");
+            }
+        }
+        t.tool("eval", json!({"tab_id":tab,"code":"document.body.innerHTML='<h1>Marker0</h1>'"})).await;
         let start = std::time::Instant::now();
         const COUNT: usize = 4096;
         let mut timings = futures_util::stream::iter(0..COUNT)
@@ -973,13 +994,16 @@ async fn overload_and_recovery() {
                     .contains("queue full")
             );
         }
+        sleep(Duration::from_millis(40)).await;
         let status = &t.devices().await[0];
         assert_eq!(status["pending"], 16);
         assert_eq!(status["queued"], 16);
         for batch in 0..2 {
             if batch == 1 {
                 for _ in 0..16 {
-                    active.push(receive(&mut ws).await);
+                    let request = receive(&mut ws).await;
+                    assert!(request["timeout_ms"].as_u64().unwrap() <= 89_960);
+                    active.push(request);
                 }
             }
             while let Some(req) = active.pop() {
@@ -1003,6 +1027,13 @@ async fn overload_and_recovery() {
             assert_eq!(call.unwrap().1["isError"], true);
         }
         let mut ws = connect_device(&t, &device).await;
+        // A malformed reply must fail only its own call and leave this socket usable.
+        calls.spawn(submit(1));
+        let req = receive(&mut ws).await;
+        assert!((1..=90_000).contains(&req["timeout_ms"].as_u64().unwrap()));
+        let malformed = format!(r#"{{"id":{},"result":{{"text":"\ud800"}}}}"#, req["id"]);
+        ws.send(Message::text(malformed)).await.unwrap();
+        assert_eq!(calls.join_next().await.unwrap().unwrap().1["isError"], true);
         for result in [None, Some(json!({"text":"recovered"}))] {
             calls.spawn(submit(1));
             let req = receive(&mut ws).await;
@@ -1042,7 +1073,7 @@ async fn batch_scenario() {
         }))
         .route("/api",axum::routing::post(||async {axum::Json(json!({"order":42,"nested":{"access_token":"private-value"}}))}));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let _browser = Browser::open(&t, "Batch").await;
+    let browser = Browser::open(&t, "Batch").await;
     let batch = |steps: Value| t.call("execute", json!({"name":"orders","steps":steps}));
     let out = t
         .tool(
@@ -1162,6 +1193,81 @@ async fn batch_scenario() {
         batch(json!([{"action":"logs","recording":"stop"},{"action":"read","query":"Inside"}]))
             .await;
     assert_ne!(stop["isError"], true, "{stop}");
+    // The same text can identify a replacement within a document, never across navigation.
+    let rerender = batch(json!([
+        {"action":"eval","code":"const b=document.querySelector('button'); b.outerHTML='<button>Find</button>'"},
+        {"action":"click","ref":button}
+    ])).await;
+    assert_ne!(rerender["isError"], true, "{rerender}");
+    let stale = batch(json!([
+        {"action":"navigate","url":"reload"},
+        {"action":"wait","selector":"main button"},
+        {"action":"click","ref":button}
+    ]))
+    .await;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(
+        stale["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Step 3"),
+        "{stale}"
+    );
+
+    // Stop must work during a wait and prevent subsequent page changes.
+    let waiting = batch(json!([
+        {"action":"wait","selector":"#not-here","timeout_ms":10000},
+        {"action":"eval","code":"document.title='not stopped'"}
+    ]));
+    let press = async {
+        let script = r#"(async () => {
+          const tabId = TAB;
+          for(let i=0;i<50;i++) {
+            const [hit] = await chrome.scripting.executeScript({target:{tabId},func:()=>{
+              const ui=globalThis.__browserAgentOverlay;
+              if(!ui?.root.classList.contains('busy')) return;
+              const rect=ui.button.getBoundingClientRect();
+              return [rect.left+rect.width/2, rect.top+rect.height/2];
+            }});
+            if(hit.result) {
+              const [x,y]=hit.result;
+              for(const type of ['mousePressed','mouseReleased'])
+                await chrome.debugger.sendCommand({tabId},'Input.dispatchMouseEvent',{type,x,y,button:'left',clickCount:1});
+              return true;
+            }
+            await new Promise(r=>setTimeout(r,100));
+          }
+          return false;
+        })()"#.replace("TAB", &id.to_string());
+        assert_eq!(browser.js("/agent-worker.js", &script).await, true);
+    };
+    let (stopped, ()) = tokio::join!(waiting, press);
+    assert_eq!(stopped["isError"], true, "{stopped}");
+    assert!(
+        stopped["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Stop"),
+        "{stopped}"
+    );
+    assert_eq!(batch(json!([{"action":"read"}])).await["isError"], true);
+    let resume = format!(
+        r#"chrome.scripting.executeScript({{target:{{tabId:{id}}},func:()=>{{
+        const ui=globalThis.__browserAgentOverlay;
+        const box=ui.button.getBoundingClientRect();
+        return [box.left+box.width/2,box.top+box.height/2];
+    }}}}).then(async ([hit])=>{{
+        const [x,y]=hit.result;
+        for(const type of ['mousePressed','mouseReleased']) await chrome.debugger.sendCommand({{tabId:{id}}},'Input.dispatchMouseEvent',{{type,x,y,button:'left',clickCount:1}});
+    }})"#
+    );
+    browser.js("/agent-worker.js", &resume).await;
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        t.tool("read", json!({"tab_id":id}))
+            .await
+            .contains("Title: Orders")
+    );
     assert_ne!(batch(json!([{"action":"close"}])).await["isError"], true);
     assert_eq!(batch(json!([{"action":"read"}])).await["isError"], true);
 }

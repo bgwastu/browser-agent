@@ -5,3 +5,4 @@
 *.zip
 /extension/dist/
 /node_modules/
+/extension/.dist.*/

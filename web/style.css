@@ -268,3 +268,13 @@ details button {
     animation: none !important;
   }
 }
+
+#events .call-detail {
+  grid-column: 1 / -1;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+#feed-help,
+#devices .row small {
+  font-size: 13px;
+}
