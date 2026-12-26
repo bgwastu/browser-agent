@@ -211,7 +211,9 @@ async function dispatch(request) {
   switch (request.method) {
     case "tabs": {
       const { window_id, query = "", group } = request.params;
-      const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal", "popup"] });
+      const windows = await chrome.windows
+        .getAll({ populate: true, windowTypes: ["normal", "popup"] })
+        .catch((e) => (/no current window/i.test(String(e)) ? [] : Promise.reject(e)));
       const groups = await groupTitles(windows.map((w) => w.id));
       const tabs = windows
         .filter((w) => !w.incognito && (window_id === undefined || window_id === w.id))

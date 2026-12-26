@@ -21,7 +21,9 @@ function status(message) {
 async function heartbeat(ws) {
   const { paused, device } = await chrome.storage.local.get(["paused", "device"]);
   if (ws !== socket || ws.readyState !== WebSocket.OPEN || !device) return;
-  const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal", "popup"] });
+  const windows = await chrome.windows
+    .getAll({ populate: true, windowTypes: ["normal", "popup"] })
+    .catch((e) => (/no current window/i.test(String(e)) ? [] : Promise.reject(e)));
   status(paused ? "Paused" : "Connected");
   ws.send(
     JSON.stringify({
