@@ -307,7 +307,7 @@ export function snapshotPage(options) {
     if (refQuery) {
       if (!line.startsWith(`[${refQuery}] `)) return;
     } else {
-      if (!options.text && options.interactive && !line.startsWith("[e") && !line.startsWith("#")) return;
+      if (!options.text && options.interactive && !line.startsWith("[e") && (query || !line.startsWith("#"))) return;
       if (query && !line.toLowerCase().includes(query)) return;
     }
     if (matches++) output.append("\n");
@@ -352,7 +352,7 @@ export function snapshotPage(options) {
       if (element.tagName === "SELECT") return;
     } else if (role === "heading") {
       const level = /^H([1-6])$/.exec(element.tagName)?.[1] ?? element.getAttribute("aria-level") ?? "";
-      push(`${"#".repeat(Number(level) || 2)} ${clean(textIn(element))}`);
+      push(`${"#".repeat(Number(level) || 2)} ${clean(textIn(element), options.interactive ? 200 : Infinity)}`);
       return;
     } else if (element.tagName === "TR" && isText(element)) {
       const cells = Array.from(element.children)

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { textWindow } from "../extension/browser/page/window.js";
 import { snapshotPage } from "../extension/browser/page/snapshot.js";
+import { groupTitles } from "../extension/browser/driver/tabs.js";
 import { encodeReply } from "../extension/browser/driver/reply.js";
 import { consoleLog, networkLog, logPage, recordEvent } from "../extension/browser/driver/recording.js";
 
@@ -110,4 +111,75 @@ test("cancellation in a tab queue preserves ordering and leaves other tabs indep
   gate.resolve();
   await Promise.all([first, assert.rejects(second, /before execution/), third]);
   assert.deepEqual(events, ["first", "other", "third"]);
+});
+
+test("interactive reads cap long headings and exclude headings when querying controls", () => {
+  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
+  globalThis.location = { href: "https://x.com/example/status/1" };
+  const makeEl = (tagName, opts = {}) => ({
+    tagName,
+    nodeType: 1,
+    innerText: opts.innerText ?? "",
+    textContent: opts.innerText ?? "",
+    shadowRoot: null,
+    childNodes: opts.childNodes ?? [],
+    children: opts.childNodes ?? [],
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 10,
+    getAttribute: (name) => opts.attrs?.[name] ?? null,
+    hasAttribute: (name) => opts.attrs?.[name] !== undefined,
+    setAttribute() {},
+    removeAttribute() {},
+    getClientRects: () => [1],
+    getElementsByTagName: () => [],
+    querySelector: (sel) => (sel === "slot" ? null : opts.childNodes?.[0] ?? null),
+    querySelectorAll: () => [],
+  });
+  const longHeading = makeEl("H1", { innerText: `Long post about what it looks like ${"x".repeat(500)}` });
+  const likeBtn = makeEl("BUTTON", { attrs: { "aria-label": "42 Likes. Like" } });
+  const body = makeEl("BODY", { childNodes: [longHeading, likeBtn] });
+  const doc = {
+    title: "Post",
+    body,
+    documentElement: body,
+    querySelectorAll: () => [],
+    defaultView: { getComputedStyle: () => ({ display: "block" }) },
+  };
+  for (const el of [body, longHeading, likeBtn]) el.ownerDocument = doc;
+  globalThis.document = doc;
+
+  const read = (options) =>
+    snapshotPage({ scope: null, offset: 0, start: 1, maxBytes: 4096, maxChars: 4096, ...options });
+  const queried = read({ interactive: true, query: "Like", maxChars: 200 });
+  assert.ok(queried.text.endsWith('\n[e1] button "42 Likes. Like"'));
+  assert.ok(!queried.text.includes("# Long post"));
+  const interactive = read({ interactive: true, maxChars: 400 });
+  assert.ok(interactive.text.includes('[e1] button "42 Likes. Like"'));
+  assert.ok(interactive.text.includes("\n# Long post"));
+  assert.ok(interactive.text.length < 400);
+  const full = read({});
+  assert.ok(full.text.includes("x".repeat(500)));
+});
+
+test("groupTitles queries per window and ignores No current window errors", async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    const calls = [];
+    globalThis.chrome = {
+      tabGroups: {
+        query: async (filter) => {
+          calls.push(filter);
+          if (filter.windowId === 1) return [{ id: 10, title: "companion" }];
+          throw new Error("No current window");
+        },
+      },
+    };
+    assert.deepEqual([...(await groupTitles([])).entries()], []);
+    assert.deepEqual([...(await groupTitles([1, 2])).entries()], [[10, "companion"]]);
+    assert.deepEqual([...(await groupTitles()).entries()], []);
+    assert.deepEqual(calls, [{ windowId: 1 }, { windowId: 2 }, {}]);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
 });

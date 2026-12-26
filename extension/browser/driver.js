@@ -123,7 +123,8 @@ async function placeOpenedTabs(tabId, opened, start, agent) {
     }
     if (!allowed(tab) || (owners.has(id) && owners.get(id).agent !== agent)) continue;
     if (source?.windowId === tab.windowId) await groupTab(id, group).catch(() => {});
-    tabs.push(tabSummary(await chrome.tabs.get(id), await groupTitles()));
+    const freshTab = await chrome.tabs.get(id);
+    tabs.push(tabSummary(freshTab, await groupTitles([freshTab.windowId])));
   }
   return tabs;
 }
@@ -210,10 +211,8 @@ async function dispatch(request) {
   switch (request.method) {
     case "tabs": {
       const { window_id, query = "", group } = request.params;
-      const [windows, groups] = await Promise.all([
-        chrome.windows.getAll({ populate: true, windowTypes: ["normal", "popup"] }),
-        groupTitles(),
-      ]);
+      const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal", "popup"] });
+      const groups = await groupTitles(windows.map((w) => w.id));
       const tabs = windows
         .filter((w) => !w.incognito && (window_id === undefined || window_id === w.id))
         .flatMap((w) =>
@@ -252,7 +251,8 @@ async function dispatch(request) {
         await waitForLoad(tabId);
         const waitFor = waitForParam(params);
         const waited = waitFor !== null ? await waitForText(tabId, waitFor) : undefined;
-        const tab = tabSummary(await chrome.tabs.get(tabId), await groupTitles());
+        const rawTab = await chrome.tabs.get(tabId);
+        const tab = tabSummary(rawTab, await groupTitles([rawTab.windowId]));
         return { opened: tab, ...(waited !== undefined ? { wait_for: waited } : {}) };
       }
       const tabId = await existingTab(params.tab_id);

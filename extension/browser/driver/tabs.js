@@ -17,8 +17,12 @@ async function groupTab(tabId, agent) {
   const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
   await chrome.tabGroups.update(groupId, { title: agent, color: groupColor(agent), collapsed: false });
 }
-async function groupTitles() {
-  return new Map((await chrome.tabGroups.query({})).map((group) => [group.id, group.title ?? ""]));
+async function groupTitles(windowIds) {
+  const groups =
+    windowIds !== undefined
+      ? (await Promise.all(windowIds.map((windowId) => chrome.tabGroups.query({ windowId }).catch(() => [])))).flat()
+      : await chrome.tabGroups.query({}).catch(() => []);
+  return new Map(groups.map((group) => [group.id, group.title ?? ""]));
 }
 function tabSummary(tab, groups) {
   const group = tab.groupId !== undefined && tab.groupId !== -1 ? groups.get(tab.groupId) : undefined;
